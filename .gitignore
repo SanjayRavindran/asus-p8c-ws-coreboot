@@ -1,0 +1,25 @@
+build/
+outputs/
+release-out/
+coreboot/
+ipxe/
+stock/
+rea_extract/
+*.rom
+*.ROM
+*.bin
+*.vbt
+*.CAP
+*.efi
+*.pdf
+*.exe
+*.bak
+*.swp
+__pycache__/
+.DS_Store
+
+# Allow committed motherboard/chipset firmware blobs
+!blobs/
+!blobs/*.bin
+!blobs/*.vbt
+!blobs/*.txt

@@ -1,0 +1,43 @@
+# ASUS P8C WS Live Stock BIOS 3703 Baseline (192.168.1.27)
+Captured: 2026-12-02
+
+## System & Firmware Identity
+- Host: `zero@192.168.1.27` (hostname `h61`, Linux `7.0.0-44-generic` x86_64)
+- BIOS Vendor / Version: `American Megatrends Inc.` / `3703`
+- Workspace Stock ROMs / Dumps:
+  - `P8C-WS-ASUS-3703.rom`, `p8c_stock_dump0.bin`, `p8c_stock_dump1.bin`, `p8c_stock_dump3.bin` (`8,388,608` B, SHA-256 `d714409b57947ba5a81a12c849177ae60410b87844f7347c39f921cce7b0dc54`)
+  - `p8c-ws-real-spi-stock-dump.bin` (`8,388,608` B, SHA-256 `b2af1820d9e450501490f3e240263c00252d78664ccffdb1e9a2f6fda1a4e0bc`)
+  - `P8C-WS-ASUS-3703.CAP` (`8,390,656` B, SHA-256 `eb269d47be32e4266a934083a0c0075263ebc654f0972b839110ece055b7b2b4`)
+
+## Memory Inventory & Stock MRC Registers (32 GiB Dual-Channel @ DDR3-1600)
+- `ChannelA-DIMM0` (`0x50`): Kingston `HX318C10F/8`, 8 GB, 2 ranks, x8, 64-bit Non-ECC, mirrored=True, refcard=1, tCK=0.990 ns, CAS=[6,7,8,9,10,11], XMP=False
+- `ChannelA-DIMM1` (`0x51`): Kingston `DDR3 1866 8G`, 8 GB, 2 ranks, x8, 64-bit Non-ECC, mirrored=True, refcard=1, tCK=1.125 ns, CAS=[6,7,8,9,10,11], XMP=False
+- `ChannelB-DIMM0` (`0x52`): Kingston `DDR3 1866 8G`, 8 GB, 2 ranks, x8, 64-bit Non-ECC, mirrored=True, refcard=1, tCK=1.125 ns, CAS=[6,7,8,9,10,11], XMP=False
+- `ChannelB-DIMM1` (`0x53`): Kingston `HX318C10F/8`, 8 GB, 2 ranks, x8, 64-bit Non-ECC, mirrored=True, refcard=1, tCK=0.990 ns, CAS=[6,7,8,9,10,11], XMP=False
+- `MC_BIOS_DATA` (`0x5e04`) = `0x00000006` (800 MHz / DDR3-1600)
+- `MAD_CHNL` (`0x5000`) = `0x00000024` | `MAD_DIMM_0/1` = `0x00662020` | `MAD_ZR` = `0x40800000` | `CHANNEL_HASH` = `0x00a030ce`
+- `TC_DBP_0/1` = `0x001c8bbb` (11-11-11-28) | `TC_RAP_0/1` = `0x8c186465` (`tCMD=2` / 2T) | `TC_RWP_0/1` = `0x0a022220` | `TC_OTHP_0/1` = `0x000058b4`
+- `SC_ROUNDT_LAT_0` = `0x2a2a2a2a` | `SC_IO_LATENCY_0` = `0x000e2233`
+- `SC_ROUNDT_LAT_1` = `0x2b2b2b2b` | `SC_IO_LATENCY_1` = `0x000e3333`
+
+## PCH GPIO, LPC, RCBA, USB, Audio, NICs, Super I/O (NCT6776F)
+- `PMBASE` = `0x0400`, `GPIOBASE` = `0x0500`, `RCBA` = `0xfed1c000` (`GCS=0x00000c65`, `FD=0x179e1fe1`, `FD2=0x0000001d`)
+- `LPC_IO_DEC` = `0x3c0f0010`, `GEN1_DEC` = `0x000c0291` (`0x290/0x10`), `GEN2_DEC` = `0x00fc0a01` (`0x0a00/0x100`)
+- `GEN_PMCON_1_2` = `0x00800e18`, `GEN_PMCON_3` = `0x00061809`
+- PCH GPIO bit-for-bit vs upstream `variants/p8c_ws/gpio.c`: zero diffs across Set 1/2/3 (`USE_SEL`, `IO_SEL`, `GP_LVL`, `BLINK=0x00040000`, `INV=0x00002040`).
+- `RCBA USBIR00..13`:
+  - Ports 0..3 = `0x20000f5b` (index 7), Ports 4..6 = `0x2000055b` (index 2), Port 7 = `0x2000055f` (index 11), Ports 8..9 = `0x2000055b` (index 2), Ports 10..11 = `0x20000f5b` (index 7), Ports 12..13 = `0x200005fb` (direct `0x5fb`)
+  - `USBOCM1` (`0x35a0`) = `0xc0300c03`, `USBOCM2` (`0x35a4`) = `0x00241803`
+- ALC892 HDA (`0x10ec0892` / `0x104384fb`): all pin defaults match upstream `variants/p8c_ws/hda_verb.c`.
+- Dual Intel 82574L (`04:00.0` `enp4s0` 1000Mb/s Full Link UP, `05:00.0` `enp5s0` Link DOWN), both `Wake-on: g`; VIA VT6308S FireWire (`06:03.0`, `/dev/fw0`); `/dev/parport0`; `/dev/ttyS0`; VT-d `DMAR` (`dmar0=0xfed90000`, `dmar1=0xfed91000`).
+- NCT6776F Global Regs: `0x1a=0xc8 0x1b=0x0e 0x1c=0x83 0x24=0x20 0x27=0x10 0x2a=0x68 0x2c=0x80`
+- NCT6776F LDNs: `0x01` LPT1 (`0x0378` IRQ 5), `0x02` COM1 (`0x03f8` IRQ 4), `0x05` PS/2 (`0x0060` IRQ 1/12), `0x0a` ACPI (`e0=0x01 e5=0x02 e6=0x0c e7=0x11 f1=0xd0 f2=0x5d`), `0x0b` HWM (`0x0290`, `e0=0x7f e1=0x7f f3=0xa4`).
+- Stock Q-Fan Bank 2 (CPU_FAN): `20°C/80°C/100°C/100°C`, duty `0x40..0xd9..0xff`; Banks 1/3 (CHA_FAN1/2): `30°C/75°C/75°C/75°C`, duty `0x99..0xff`.
+
+## Clean-Slate Rebuilt Coreboot + EDK2 ROMs (DDR3-1600 Ceiling)
+1. `coreboot-p8c-ws-minimal-me-full.rom`:
+   - SHA-256: `405295f5c59288cddc236df4d2ba7256278a1b7ad900317ccb7d203c28a9fd95`
+   - IFD unlocked (`FLMSTR1=0xffff0000`, `FLREG2=0x00180001`), ME 96 KiB (`AltMeDisable` SET, FTPR RSA `VALID`), `efi/ipxe.efi` injected, `5,053,284` B free in CBFS.
+2. `coreboot-p8c-ws-mecleaned-compat-full.rom`:
+   - SHA-256: `0f4e2237f662f1f5f54cd9f5bee6adb79569d0194e3bb40cd3a0f171f564f7b0`
+   - IFD unlocked (`FLMSTR1=0xffff0000`, `FLREG2=0x017f0001`), ME stock-size cleaned (`AltMeDisable` SET, FTPR RSA `VALID`), `efi/ipxe.efi` injected, `3,480,356` B free in CBFS.

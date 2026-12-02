@@ -1,0 +1,180 @@
+name: Coreboot Stable Release Cycle
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'blobs/**'
+      - 'configs/**'
+      - 'patches/**'
+      - 'scripts/**'
+      - '.github/workflows/coreboot-release.yml'
+  # Coreboot targets quarterly stable releases (YY.03 / YY.06 / YY.09 / YY.12).
+  # Poll on the 1st and 15th of each month and auto-publish whenever a new YY.MM tag lands.
+  schedule:
+    - cron: '0 6 1,15 * *'
+  workflow_dispatch:
+    inputs:
+      coreboot_ref:
+        description: 'Coreboot git tag or commit SHA (leave blank for latest official YY.MM tag)'
+        required: false
+        default: ''
+      release_tag:
+        description: 'Release tag override (leave blank to derive v<coreboot_tag>)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: coreboot/coreboot-sdk:2026-09-27_97eb3c4d52
+      options: --user root
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      coreboot_ref: ${{ steps.meta.outputs.coreboot_ref }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Ensure build prerequisites (liblzma-dev for iPXE)
+        run: |
+          if ! dpkg -s liblzma-dev >/dev/null 2>&1; then
+            apt-get update && apt-get install -y --no-install-recommends liblzma-dev
+          fi
+
+      - name: Resolve target Coreboot stable tag
+        id: meta
+        run: |
+          git config --global --add safe.directory "*"
+          REF="${{ github.event.inputs.coreboot_ref }}"
+          if [ -z "$REF" ]; then
+            REF="$(git ls-remote --tags https://github.com/coreboot/coreboot.git \
+              | grep -oE 'refs/tags/[0-9]{2}\.[0-9]{2}$' \
+              | sed 's#refs/tags/##' \
+              | sort -V \
+              | tail -n 1)"
+          fi
+          TAG="${{ github.event.inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="v${REF}"
+          fi
+          echo "coreboot_ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Resolved Coreboot ref=$REF, Release tag=$TAG"
+
+      - name: Clone upstream Coreboot at target ref
+        run: |
+          git init coreboot
+          cd coreboot
+          git remote add origin https://github.com/coreboot/coreboot.git
+          git fetch --depth 1 origin "${{ steps.meta.outputs.coreboot_ref }}"
+          git checkout FETCH_HEAD
+          git submodule update --init --checkout --depth 1 \
+            3rdparty/intel-microcode \
+            3rdparty/libgfxinit \
+            3rdparty/libhwbase \
+            3rdparty/vboot
+
+      - name: Build & verify both 8 MiB ASUS P8C WS ROMs (minimal-me and mecleaned-compat)
+        env:
+          ROOT_DIR: ${{ github.workspace }}
+          COREBOOT_DIR: ${{ github.workspace }}/coreboot
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          OUT_DIR: ${{ github.workspace }}/release-out
+        run: |
+          bash scripts/build_release_roms.sh
+
+      - name: Upload release assets artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: asus-p8c-ws-release-assets
+          path: release-out/*
+
+  publish:
+    needs: build
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download release assets
+        uses: actions/download-artifact@v8
+        with:
+          name: asus-p8c-ws-release-assets
+          path: release-out
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL_TAG: ${{ needs.build.outputs.release_tag }}
+          CB_REF: ${{ needs.build.outputs.coreboot_ref }}
+        run: |
+          if gh release view "$REL_TAG" >/dev/null 2>&1; then
+            echo "Release $REL_TAG already exists; skipping duplicate creation."
+            exit 0
+          fi
+
+          MIN_ROM="release-out/asus-p8c-ws-coreboot-${REL_TAG}-minimal-me-full.rom"
+          COMPAT_ROM="release-out/asus-p8c-ws-coreboot-${REL_TAG}-mecleaned-compat-full.rom"
+          if [ ! -f "$MIN_ROM" ] || [ ! -f "$COMPAT_ROM" ]; then
+            echo "ERROR: Missing expected release ROMs in release-out/" >&2
+            ls -la release-out/ >&2
+            exit 1
+          fi
+
+          export SHA_MIN="$(sha256sum "$MIN_ROM" | awk '{print $1}')"
+          export SHA_COMPAT="$(sha256sum "$COMPAT_ROM" | awk '{print $1}')"
+
+          python3 - <<'PY' > release-notes.md
+          import os, textwrap
+          tag = os.environ["REL_TAG"]
+          ref = os.environ["CB_REF"]
+          sha_min = os.environ["SHA_MIN"]
+          sha_compat = os.environ["SHA_COMPAT"]
+          print(textwrap.dedent(f"""\
+          ## ASUS P8C WS — Coreboot + MrChromebox EDK2 + iPXE Release (`{tag}`)
+
+          Automated release tracking upstream Coreboot `{ref}` (`minimal-me` and `mecleaned-compat`).
+
+          ### Release Binaries (Complete 8 MiB `W25Q64` SPI Images)
+          | File | Size | ME Configuration | SHA-256 |
+          |---|---:|---|---|
+          | `asus-p8c-ws-coreboot-{tag}-minimal-me-full.rom` *(Active / Recommended)* | `8,388,608` B (`8 MiB`) | `96 KiB` minimal ME (`8.1.2.1318`, `FTPR` RSA VALID) + `AltMeDisable=1` + Unlocked IFD (`FLMSTR1=0xffff0000`, `BIOS@0x019000`) + `~5.0 MB` free CBFS | `{sha_min}` |
+          | `asus-p8c-ws-coreboot-{tag}-mecleaned-compat-full.rom` | `8,388,608` B (`8 MiB`) | `1.5 MiB` `me_cleaner` ME (`8.1.2.1318`, `FTPR` RSA VALID) + `AltMeDisable=1` + Unlocked IFD (`FLMSTR1=0xffff0000`, `BIOS@0x180000`) | `{sha_compat}` |
+
+          ### Platform & Firmware Highlights
+          - **Virtualization, PCIe & Memory:** Intel VT-d IOMMU (`DMAR-IR`), PEG `ACS` isolation, Above-4G MMIO (`30 GiB`), Resizable BAR up to `16 GiB`, `IGD_VFIO` primary GPU toggle, Auto `1x16 Gen3` / `x8+x8` switching (`x8+x4+x4` manual-only) + `SaInitPeim` IVB Gen3/x16 recipe + `GP85 PERST#` recovery, `PCIEXP_ASPM=n`, native `raminit` (`ECC` enabled, DDR3-1600 ceiling).
+          - **UEFI Payload, Network Boot & Recovery:** MrChromebox EDK2 (`UEFIPAYLOAD`), NVMe DXE (`-D NVME_ENABLE=TRUE`), `SMMSTORE` NVRAM, Secure Boot (`Pkcs7VerifyDxe`/`RngDxe`/`Hash2DxeCrypto`), `DEL` Boot Manager menu + UEFI Shell + CBFS `efi/ipxe.efi` (`HTTPS`, `imgverify`/`imgtrust`), `ESC` 7-form CFR Setup, `1920×1080` `libgfxinit` pre-OS `fb_console` (cleared before EDK2) + `115200 8N1` `COM1` serial.
+          - **ASUS Hardware Port & OCMR:** Exact stock Q-LEDs (`GPIO48/39/38/22`, S1/S3 `GPIO27` blink, `GPIO31` + `LDN 0x16` ErP), `NCT6776F` `PECI0` SmartFan IV profiles, EPU (`EPB`), `PL1/PL2/Tau` power limits, and MemOK!/OCMR safe-mode auto-recovery + PCH TCO `~24 s` watchdog.
+
+          ### Flashing & Hardware Warnings
+          - **In-Band Linux Updates (once unlocked coreboot is running):**
+            ```bash
+            sudo p8c-flash-update asus-p8c-ws-coreboot-{tag}-minimal-me-full.rom
+            # Full BIOS region update (use when FMAP / cmos.layout / SMMSTORE layout changed):
+            sudo p8c-flash-update --mode bios asus-p8c-ws-coreboot-{tag}-minimal-me-full.rom
+            ```
+          - **External SPI (`CH341A`) & `QE=0` Hardware Warning:** Always flash `minimal-me` externally when migrating from stock ASUS `3703` or switching between `minimal-me` (`BIOS@0x019000`) and `mecleaned-compat` (`BIOS@0x180000`). ASUS P8C WS (`C216` PCH) uses single-bit SPI only — **`Winbond W25Q64BV/CV/FV` MUST keep `QE=0` (`SR2=0x00`)**; do **not** run `--set-qe`.
+
+          ### Included Supporting Assets
+          - Per-variant BIOS-region slices (`*-bios-region.bin`) & `cbfs-layout-*.txt`
+          - `p8c-ws-8mb-minimal-me.defconfig`, `p8c-ws-8mb-mecleaned-compat.defconfig`, `asus-p8c-ws-sensors.conf`
+          - `0001-p8c-ws-coreboot-enhancements.patch`, `0002-edk2-p8c-ws-boot-secureboot-cbfs-ipxe.patch`
+          - `p8c-flash-update.sh`, `SHA256SUMS.txt`
+
+          See [`BLOBS.md`](BLOBS.md) and [`README.md`](README.md) for full documentation, pinmux tables, and recovery instructions."""))
+          PY
+
+          gh release create "$REL_TAG" release-out/* \
+            --title "ASUS P8C WS Coreboot + EDK2 + iPXE ${REL_TAG} (upstream Coreboot ${CB_REF})" \
+            --notes-file release-notes.md

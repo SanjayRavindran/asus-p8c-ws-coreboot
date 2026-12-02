@@ -1,0 +1,4048 @@
+diff --git a/src/cpu/intel/model_206ax/model_206ax_init.c b/src/cpu/intel/model_206ax/model_206ax_init.c
+index 2778124c..9f3ad785 100644
+--- a/src/cpu/intel/model_206ax/model_206ax_init.c
++++ b/src/cpu/intel/model_206ax/model_206ax_init.c
+@@ -16,7 +16,11 @@
+ #include "chip.h"
+ #include <cpu/intel/smm_reloc.h>
+ #include <cpu/intel/common/common.h>
++#include <option.h>
+ #include <smbios.h>
++#if CONFIG(BOARD_ASUS_P8C_WS)
++#include <mainboard/asus/p8x7x-series/variants/p8c_ws/ocmr.h>
++#endif
+ #include <smp/node.h>
+ #include <static.h>
+ #include <types.h>
+@@ -104,6 +108,9 @@ void set_power_limits(u8 power_limit_1_time)
+ 	unsigned int power_unit;
+ 	unsigned int tdp, min_power, max_power, max_time;
+ 	u8 power_limit_1_val;
++	u32 eff_pl1_mw = conf->pl1_mw;
++	u32 eff_pl2_mw = conf->pl2_mw;
++	unsigned int pl_profile = 0;
+ 
+ 	if (power_limit_1_time >= ARRAY_SIZE(power_limit_time_sec_to_msr))
+ 		return;
+@@ -111,6 +118,28 @@ void set_power_limits(u8 power_limit_1_time)
+ 	if (!(msr.lo & PLATFORM_INFO_SET_TDP))
+ 		return;
+ 
++#if CONFIG(BOARD_ASUS_P8C_WS)
++	static const struct {
++		u32 pl1_mw;
++		u32 pl2_mw;
++		u8  tau_s;
++	} pl_profiles[] = {
++		[0] = {      0,      0, 28 },
++		[1] = {  95000, 119000, 56 },
++		[2] = { 125000, 150000, 56 },
++		[3] = {  45000,  65000, 28 },
++		[4] = {  35000,  45000, 28 },
++	};
++	pl_profile = p8c_ocmr_is_active() ? 0 : get_uint_option("cpu_power_limit", 0);
++	if (pl_profile >= ARRAY_SIZE(pl_profiles))
++		pl_profile = 0;
++	if (pl_profile != 0) {
++		eff_pl1_mw = pl_profiles[pl_profile].pl1_mw;
++		eff_pl2_mw = pl_profiles[pl_profile].pl2_mw;
++		power_limit_1_time = pl_profiles[pl_profile].tau_s;
++	}
++#endif
++
+ 	/* Get units */
+ 	msr = rdmsr(MSR_PKG_POWER_SKU_UNIT);
+ 	power_unit = 2 << ((msr.lo & 0xf) - 1);
+@@ -124,7 +153,8 @@ void set_power_limits(u8 power_limit_1_time)
+ 
+ 	printk(BIOS_DEBUG, "CPU TDP: %u Watts\n", tdp / power_unit);
+ 
+-	if (power_limit_time_msr_to_sec[max_time] > power_limit_1_time)
++	if (max_time < ARRAY_SIZE(power_limit_time_msr_to_sec) &&
++	    power_limit_time_msr_to_sec[max_time] > power_limit_1_time)
+ 		power_limit_1_time = power_limit_time_msr_to_sec[max_time];
+ 
+ 	if (min_power > 0 && tdp < min_power)
+@@ -135,14 +165,16 @@ void set_power_limits(u8 power_limit_1_time)
+ 
+ 	power_limit_1_val = power_limit_time_sec_to_msr[power_limit_1_time];
+ 
+-	limit.lo = 0;
+-	if (conf->pl1_mw) {
+-		printk(BIOS_DEBUG, "Setting PL1 to %u milliwatts\n", conf->pl1_mw);
+-		limit.lo |= ((conf->pl1_mw * power_unit) / 1000) & PKG_POWER_LIMIT_MASK;
+-	} else {
+-		/* Set long term power limit to TDP */
+-		limit.lo |= tdp & PKG_POWER_LIMIT_MASK;
++	u32 pl1_units = eff_pl1_mw ? ((eff_pl1_mw * power_unit) / 1000) : tdp;
++	if (eff_pl1_mw) {
++		if (min_power > 0 && pl1_units < min_power)
++			pl1_units = min_power;
++		if (max_power > 0 && pl1_units > max_power)
++			pl1_units = max_power;
+ 	}
++
++	limit.lo = 0;
++	limit.lo |= pl1_units & PKG_POWER_LIMIT_MASK;
+ 	if (conf->pl2_clamp) {
+ 		printk(BIOS_DEBUG, "Enabling PL1 clamping limitation\n");
+ 		limit.lo |= PKG_POWER_LIMIT_CLAMP;
+@@ -151,14 +183,12 @@ void set_power_limits(u8 power_limit_1_time)
+ 	limit.lo |= (power_limit_1_val & PKG_POWER_LIMIT_TIME_MASK) <<
+ 		PKG_POWER_LIMIT_TIME_SHIFT;
+ 
++	u32 pl2_units = eff_pl2_mw ? ((eff_pl2_mw * power_unit) / 1000) : ((tdp * 125) / 100);
++	if (eff_pl2_mw && pl2_units < pl1_units)
++		pl2_units = pl1_units;
++
+ 	limit.hi = 0;
+-	if (conf->pl2_mw) {
+-		printk(BIOS_DEBUG, "Setting PL2 to %u milliwatts\n", conf->pl2_mw);
+-		limit.hi |= ((conf->pl2_mw * power_unit) / 1000) & PKG_POWER_LIMIT_MASK;
+-	} else {
+-		/* Set short term power limit to 1.25 * TDP */
+-		limit.hi |= ((tdp * 125) / 100) & PKG_POWER_LIMIT_MASK;
+-	}
++	limit.hi |= pl2_units & PKG_POWER_LIMIT_MASK;
+ 	if (conf->pl2_clamp) {
+ 		printk(BIOS_DEBUG, "Enabling PL2 clamping limitation\n");
+ 		limit.hi |= PKG_POWER_LIMIT_CLAMP;
+@@ -167,6 +197,10 @@ void set_power_limits(u8 power_limit_1_time)
+ 	/* Power limit 2 time is only programmable on SNB EP/EX */
+ 
+ 	wrmsr(MSR_PKG_POWER_LIMIT, limit);
++	printk(BIOS_INFO,
++	       "CPU: Power Limits PL1=%uW PL2=%uW Tau=%us (SKU TDP=%uW, profile=%u)\n",
++	       pl1_units / power_unit, pl2_units / power_unit,
++	       power_limit_1_time, tdp / power_unit, pl_profile);
+ 
+ 	/* Use nominal TDP values for CPUs with configurable TDP */
+ 	if (cpu_config_tdp_levels()) {
+@@ -191,6 +225,29 @@ static void configure_turbo_ratio_limits(struct cpu_intel_model_206ax_config *co
+ 		}
+ 	}
+ 
++#if CONFIG(BOARD_ASUS_P8C_WS)
++	unsigned int oc = p8c_ocmr_is_active() ? 0 : get_uint_option("cpu_turbo_oc", 0);
++	if (oc >= 1 && oc <= 5) {
++		static const u8 delta_bins[] = { 0, 2, 4, 6 };
++		u32 new_lo = 0;
++		for (int i = 0; i < 4; i++) {
++			u32 bin = (msr.lo >> (i * 8)) & 0xff;
++			if (bin == 0)
++				continue;
++			if (oc <= 3)
++				bin += delta_bins[oc];
++			else
++				bin = (oc == 4) ? 40 : 42;
++			if (bin > 0x3f)
++				bin = 0x3f;
++			new_lo |= (bin << (i * 8));
++		}
++		msr.lo = new_lo;
++		printk(BIOS_INFO, "CPU: Unlocked K-SKU Turbo Ratio Override preset=%u (0x%08x)\n",
++		       oc, msr.lo);
++	}
++#endif
++
+ 	wrmsr(MSR_TURBO_RATIO_LIMIT, msr);
+ }
+ 
+@@ -222,10 +279,20 @@ static void configure_c_states(struct device *dev)
+ 
+ 		msr = rdmsr(MSR_POWER_CTL);
+ 		msr.lo |= (1 << 18);	// Enable Energy Perf Bias MSR 0x1b0
+-		msr.lo |= (1 << 1);	// C1E Enable
++		if (get_uint_option("c1e_enable", 1))
++			msr.lo |= (1 << 1);	// C1E Enable
++		else
++			msr.lo &= ~(1 << 1);
+ 		msr.lo |= (1 << 0);	// Bi-directional PROCHOT#
+ 		wrmsr(MSR_POWER_CTL, msr);
+ 
++		static const u8 epb_map[] = { 6, 0, 15 };
++		unsigned int epu = get_uint_option("epu_mode", 0);
++		u8 epb = epb_map[(epu < ARRAY_SIZE(epb_map)) ? epu : 0];
++		msr = rdmsr(0x1b0);
++		msr.lo = (msr.lo & ~0x0fU) | epb;
++		wrmsr(0x1b0, msr);
++
+ 		/* C3 Interrupt Response Time Limit */
+ 		msr.hi = 0;
+ 		if (IS_IVY_CPU(cpu_get_cpuid()))
+diff --git a/src/device/device.c b/src/device/device.c
+index dd41eda3..0732cce8 100644
+--- a/src/device/device.c
++++ b/src/device/device.c
+@@ -8,6 +8,10 @@
+ #include <device/device.h>
+ #include <device/pci_def.h>
+ #include <device/pci_ids.h>
++#include <option.h>
++#if CONFIG(BOARD_ASUS_P8C_WS)
++#include <mainboard/asus/p8x7x-series/variants/p8c_ws/ocmr.h>
++#endif
+ #include <post.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -258,12 +262,20 @@ static void set_vga_bridge_bits(void)
+ 	if (!vga)
+ 		vga = vga_onboard;
+ 
+-	if (CONFIG(ONBOARD_VGA_IS_PRIMARY) && vga_onboard)
++	unsigned int primary_opt = get_uint_option("primary_display", 0);
++#if CONFIG(BOARD_ASUS_P8C_WS)
++	if (p8c_ocmr_is_active())
++		primary_opt = 0;
++#endif
++	const bool prefer_onboard =
++		CONFIG(ONBOARD_VGA_IS_PRIMARY) && (primary_opt == 0);
++
++	if (prefer_onboard && vga_onboard)
+ 		vga = vga_onboard;
+ 
+ 	/* If we prefer plugin VGA over chipset VGA, the chipset might
+ 	   want to know. */
+-	if (!CONFIG(ONBOARD_VGA_IS_PRIMARY) && (vga != vga_onboard) &&
++	if (!prefer_onboard && (vga != vga_onboard) &&
+ 		vga_onboard && vga_onboard->ops && vga_onboard->ops->vga_disable) {
+ 		printk(BIOS_DEBUG, "Use plugin graphics over integrated.\n");
+ 		vga_onboard->ops->vga_disable(vga_onboard);
+diff --git a/src/mainboard/asus/p8x7x-series/Kconfig b/src/mainboard/asus/p8x7x-series/Kconfig
+index 5e6ca311..07fef233 100644
+--- a/src/mainboard/asus/p8x7x-series/Kconfig
++++ b/src/mainboard/asus/p8x7x-series/Kconfig
+@@ -17,9 +17,11 @@ config BOARD_ASUS_P8X7X_SERIES
+ config BOARD_ASUS_P8C_WS
+ 	select BOARD_ASUS_P8X7X_SERIES
+ 	select BOARD_ROMSIZE_KB_8192
++	select HAVE_SHARED_PS2_PORT
+ 	select MEMORY_MAPPED_TPM
+ 	select SUPERIO_NUVOTON_NCT6776
+ 	select SUPERIO_NUVOTON_COMMON_COM_A
++	select SUPERIO_NUVOTON_COMMON_HWM
+ 	select USE_NATIVE_RAMINIT
+ 
+ config BOARD_ASUS_P8H77_V
+@@ -118,4 +120,7 @@ config CMOS_LAYOUT_FILE
+ config SUPERIO_NUVOTON_PNP_BASE
+ 	default 0x2e
+ 
++config PRERAM_CBMEM_CONSOLE_SIZE
++	default 0x4000 if BOARD_ASUS_P8C_WS
++
+ endif
+diff --git a/src/mainboard/asus/p8x7x-series/Makefile.mk b/src/mainboard/asus/p8x7x-series/Makefile.mk
+index 3fc1de8f..6e2d8158 100644
+--- a/src/mainboard/asus/p8x7x-series/Makefile.mk
++++ b/src/mainboard/asus/p8x7x-series/Makefile.mk
+@@ -7,3 +7,7 @@ romstage-y  += variants/$(VARIANT_DIR)/gpio.c
+ ramstage-y  += variants/$(VARIANT_DIR)/hda_verb.c
+ ramstage-$(CONFIG_MAINBOARD_USE_LIBGFXINIT) += variants/$(VARIANT_DIR)/gma-mainboard.ads
+ ramstage-$(CONFIG_DRIVERS_OPTION_CFR) += cfr.c
++ramstage-$(CONFIG_BOARD_ASUS_P8C_WS) += variants/p8c_ws/board_init.c
++ramstage-$(CONFIG_BOARD_ASUS_P8C_WS) += variants/p8c_ws/hw_info.c
++ramstage-$(CONFIG_BOARD_ASUS_P8C_WS) += variants/p8c_ws/fb_console.c
++smm-$(CONFIG_BOARD_ASUS_P8C_WS) += variants/p8c_ws/smihandler.c
+diff --git a/src/mainboard/asus/p8x7x-series/acpi/superio.asl b/src/mainboard/asus/p8x7x-series/acpi/superio.asl
+index 3fb0be5b..bfc85366 100644
+--- a/src/mainboard/asus/p8x7x-series/acpi/superio.asl
++++ b/src/mainboard/asus/p8x7x-series/acpi/superio.asl
+@@ -7,6 +7,11 @@
+ #define NCT677X_SHOW_SP1
+ #endif
+ 
++#if CONFIG(BOARD_ASUS_P8C_WS)
++#define NCT677X_SHOW_PP
++#define NCT677X_SHOW_HWM
++#endif
++
+ /* TODO: Exclude next lines for variants without PS/2 port */
+ #define NCT677X_SHOW_KBC
+ #define SUPERIO_KBC_PS2KID	PS2K
+diff --git a/src/mainboard/asus/p8x7x-series/cfr.c b/src/mainboard/asus/p8x7x-series/cfr.c
+index dcefb4a1..f00b112d 100644
+--- a/src/mainboard/asus/p8x7x-series/cfr.c
++++ b/src/mainboard/asus/p8x7x-series/cfr.c
+@@ -6,6 +6,457 @@
+ #include <southbridge/intel/bd82x6x/cfr.h>
+ #include <superio/nuvoton/common/nuvoton.h>
+ 
++#if CONFIG(BOARD_ASUS_P8C_WS)
++#include "variants/p8c_ws/hw_info.h"
++
++static const struct sm_object dram_max_speed = SM_DECLARE_ENUM({
++	.flags		= CFR_OPTFLAG_RUNTIME,
++	.opt_name	= "dram_max_speed",
++	.ui_name	= "DRAM Max Frequency",
++	.ui_helptext	= "Maximum DDR3 memory clock (locked to 1600 MT/s ceiling per P8C WS 3703).",
++	.default_value	= 0,
++	.values		= (const struct sm_enum_value[]) {
++				{ "Auto (up to 1600)",		0 },
++				{ "DDR3-1600 (800 MHz)",	1 },
++				{ "DDR3-1333 (666 MHz)",	2 },
++				{ "DDR3-1066 (533 MHz)",	3 },
++				SM_ENUM_VALUE_END },
++});
++
++static const struct sm_object peg_bifurcation = SM_DECLARE_ENUM({
++	.flags		= CFR_OPTFLAG_RUNTIME,
++	.opt_name	= "peg_bifurcation",
++	.ui_name	= "PCIe x16 Slot Switching",
++	.ui_helptext	= "Auto switches Slot 1 (x16 Gen3) vs Dual Slot 1+2 (x8/x8) from hardware. x8/x4/x4 is manual only.",
++	.default_value	= 0,
++	.values		= (const struct sm_enum_value[]) {
++				{ "Auto (1x16 Gen3 / Dual x8+x8)",	0 },
++				{ "Force 1x16 Gen3 (Slot 1 Only)",	1 },
++				{ "Force 2x8 (Slot 1 + Slot 2)",		2 },
++				{ "Manual 1x8+2x4 (Manual Only)",	3 },
++				SM_ENUM_VALUE_END },
++});
++
++static const struct sm_object hyper_threading = SM_DECLARE_BOOL({
++	.flags		= CFR_OPTFLAG_RUNTIME,
++	.opt_name	= "hyper_threading",
++	.ui_name	= "Hyper-Threading",
++	.ui_helptext	= "Enable or disable CPU Hyper-Threading.",
++	.default_value	= true,
++});
++
++static const struct sm_object cpu_turbo = SM_DECLARE_BOOL({
++	.flags		= CFR_OPTFLAG_RUNTIME,
++	.opt_name	= "cpu_turbo",
++	.ui_name	= "Intel Turbo Boost",
++	.ui_helptext	= "Enable or disable Intel Turbo Boost Technology.",
++	.default_value	= true,
++});
++
++static const struct sm_object audio_panel_type = SM_DECLARE_ENUM({
++	.flags		= CFR_OPTFLAG_RUNTIME,
++	.opt_name	= "audio_panel_type",
++	.ui_name	= "Front Panel Audio Type",
++	.default_value	= 0,
++	.values		= (const struct sm_enum_value[]) {
++				{ "HD",		0 },
++				{ "AC97",	1 },
++				SM_ENUM_VALUE_END },
++});
++
++static const struct sm_object ps2_port_role = SM_DECLARE_ENUM({
++	.flags		= CFR_OPTFLAG_RUNTIME,
++	.opt_name	= "ps2_port_role",
++	.ui_name	= "Combo PS/2 Port Role",
++	.default_value	= 0,
++	.values		= (const struct sm_enum_value[]) {
++				{ "Keyboard",	PS2_PORT_ROLE_KEYBOARD },
++				{ "Mouse",	PS2_PORT_ROLE_MOUSE },
++#if CONFIG(DRIVERS_PS2_KEYBOARD)
++				{ "Auto",	PS2_PORT_ROLE_AUTO },
++#endif
++				SM_ENUM_VALUE_END },
++});
++
++static const struct sm_object fan_profile = SM_DECLARE_ENUM({
++	.flags		= CFR_OPTFLAG_RUNTIME,
++	.opt_name	= "fan_profile",
++	.ui_name	= "Q-Fan SmartFan IV Profile",
++	.ui_helptext	= "NCT6776F curve for CPU_FAN, CHA_FAN1, and CHA_FAN2/3 driven by PECI0.",
++	.default_value	= 0,
++	.values		= (const struct sm_enum_value[]) {
++				{ "Balanced (Default)",	0 },
++				{ "Quiet",		1 },
++				{ "Performance",	2 },
++				{ "Full Speed",		3 },
++				SM_ENUM_VALUE_END },
++});
++
++static const struct sm_object fb_debug_pause = SM_DECLARE_ENUM({
++	.flags		= CFR_OPTFLAG_RUNTIME,
++	.opt_name	= "fb_debug_pause",
++	.ui_name	= "Monitor Debug/POST Pause",
++	.ui_helptext	= "How long to display Coreboot POST log before launching UEFI.",
++	.default_value	= 1,
++	.values		= (const struct sm_enum_value[]) {
++				{ "0s (Immediate)",	0 },
++				{ "3s (Default)",	1 },
++				{ "5s",			2 },
++				{ "10s",		3 },
++				SM_ENUM_VALUE_END },
++});
++
++static const struct sm_object wol_enable = SM_DECLARE_BOOL({
++	.flags		= CFR_OPTFLAG_RUNTIME,
++	.opt_name	= "wol_enable",
++	.ui_name	= "Wake-on-LAN (S3/S4/S5)",
++	.ui_helptext	= "Keep WOL_EN_OVRD and PME/PCIe wake GPEs armed in S5 (overridden by ErP Ready).",
++	.default_value	= true,
++});
++
++static const struct sm_object erp_ready = SM_DECLARE_BOOL({
++	.flags		= CFR_OPTFLAG_RUNTIME,
++	.opt_name	= "erp_ready",
++	.ui_name	= "ErP Ready (Deep S4/S5)",
++	.ui_helptext	= "Drive EUP_CTRL (GPIO31) and NCT6776F LDN 0x16 deep sleep in S4/S5 (disables WoL).",
++	.default_value	= false,
++});
++
++static const struct sm_object qled_enable = SM_DECLARE_BOOL({
++	.flags		= CFR_OPTFLAG_RUNTIME,
++	.opt_name	= "qled_enable",
++	.ui_name	= "ASUS Q-LEDs (CPU/DRAM/VGA/BOOT)",
++	.ui_helptext	= "Signal POST stages on PCH GPIO48/GPIO39/GPIO38/GPIO22 and clear before OS.",
++	.default_value	= true,
++});
++
++static const struct sm_object s3_pled_blink = SM_DECLARE_BOOL({
++	.flags		= CFR_OPTFLAG_RUNTIME,
++	.opt_name	= "s3_pled_blink",
++	.ui_name	= "S3 Sleep Power LED Blink",
++	.ui_helptext	= "Enable PCH GPO_BLINK on PLED (GPIO27) during ACPI S1/S3 sleep.",
++	.default_value	= true,
++});
++
++static const struct sm_object epu_mode = SM_DECLARE_ENUM({
++	.flags		= CFR_OPTFLAG_RUNTIME,
++	.opt_name	= "epu_mode",
++	.ui_name	= "ASUS EPU Power Profile (EPB)",
++	.ui_helptext	= "Configure CPU IA32_ENERGY_PERF_BIAS (Balanced=6, Performance=0, Power Saving=15).",
++	.default_value	= 0,
++	.values		= (const struct sm_enum_value[]) {
++				{ "Balanced (EPB=6)",		0 },
++				{ "Performance (EPB=0)",	1 },
++				{ "Power Saving (EPB=15)",	2 },
++				SM_ENUM_VALUE_END },
++});
++
++static const struct sm_object c1e_enable = SM_DECLARE_BOOL({
++	.flags		= CFR_OPTFLAG_RUNTIME,
++	.opt_name	= "c1e_enable",
++	.ui_name	= "CPU Enhanced C1E Halt",
++	.ui_helptext	= "Enable or disable C1E low-power state in MSR_POWER_CTL (0x1fc).",
++	.default_value	= true,
++});
++
++static const struct sm_object cpu_power_limit = SM_DECLARE_ENUM({
++	.flags		= CFR_OPTFLAG_RUNTIME,
++	.opt_name	= "cpu_power_limit",
++	.ui_name	= "CPU Power Limit (PL1/PL2)",
++	.ui_helptext	= "Program MSR_PKG_POWER_LIMIT (0x610) sustained PL1 / burst PL2 limits (clamped by CPU SKU).",
++	.default_value	= 0,
++	.values		= (const struct sm_enum_value[]) {
++				{ "Stock SKU TDP (Default)",		0 },
++				{ "Sustained Turbo (95W / 119W)",	1 },
++				{ "Workstation Max (125W / 150W)",	2 },
++				{ "Eco / Quiet (45W / 65W)",		3 },
++				{ "Low Power (35W / 45W)",		4 },
++				SM_ENUM_VALUE_END },
++});
++
++static const struct sm_object cpu_turbo_oc = SM_DECLARE_ENUM({
++	.flags		= CFR_OPTFLAG_RUNTIME,
++	.opt_name	= "cpu_turbo_oc",
++	.ui_name	= "Turbo Ratio Limit (K-SKU Only)",
++	.ui_helptext	= "Adjust MSR_TURBO_RATIO_LIMIT (0x1ad) on unlocked K-series CPUs; locked Xeons skip safely.",
++	.default_value	= 0,
++	.values		= (const struct sm_enum_value[]) {
++				{ "Stock Ratio (Default)",		0 },
++				{ "+2 Bins (+200 MHz)",			1 },
++				{ "+4 Bins (+400 MHz)",			2 },
++				{ "+6 Bins (+600 MHz)",			3 },
++				{ "All-Core 4.0 GHz (40x)",		4 },
++				{ "All-Core 4.2 GHz (42x)",		5 },
++				SM_ENUM_VALUE_END },
++});
++
++static const struct sm_object ocmr_enable = SM_DECLARE_BOOL({
++	.flags		= CFR_OPTFLAG_RUNTIME,
++	.opt_name	= "ocmr_enable",
++	.ui_name	= "MemOK! / OCMR Auto-Recovery",
++	.ui_helptext	= "On 4s power hold, TCO timeout, or 2x failed boots, bypass MRC & boot DDR3-1333 2T safely.",
++	.default_value	= true,
++});
++
++static const struct sm_object ocmr_wdt_enable = SM_DECLARE_BOOL({
++	.flags		= CFR_OPTFLAG_RUNTIME,
++	.opt_name	= "ocmr_wdt_enable",
++	.ui_name	= "Pre-OS Boot Watchdog (PCH TCO ~24s)",
++	.ui_helptext	= "Arm C216 PCH TCO timer during RAM init & POST; auto-disarmed cleanly before UEFI payload.",
++	.default_value	= true,
++});
++
++static const struct sm_object dram_force_2t = SM_DECLARE_BOOL({
++	.flags		= CFR_OPTFLAG_RUNTIME,
++	.opt_name	= "dram_force_2t",
++	.ui_name	= "Force DDR3 2T Command Rate",
++	.ui_helptext	= "Force 2T command timing for maximum stability on 4-DIMM or marginal modules.",
++	.default_value	= false,
++});
++
++static struct sm_object recovery_how_note = SM_DECLARE_COMMENT({
++	.ui_name	= "MemOK! Trigger: Hold Power 4s or 2x Failed POST -> Auto Safe Mode (DDR3-1333 2T + IGD)",
++	.ui_helptext	= "Clears automatically after a clean boot to payload; DRAM_LED (GPIO39) blinks 3x on trigger.",
++});
++
++static struct sm_object flash_preos_note = SM_DECLARE_COMMENT({
++	.ui_name	= "Pre-OS Recovery (DEL Menu): UEFI Shell (fs0:) | iPXE Network Boot | Boot From File",
++	.ui_helptext	= "Both UEFI Shell and efi/ipxe.efi live in CBFS on SPI flash; works with zero OS drives.",
++});
++
++static struct sm_object flash_os_note = SM_DECLARE_COMMENT({
++	.ui_name	= "Linux In-Band Flash: sudo p8c-flash-update <rom.bin> (--mode coreboot | bios)",
++	.ui_helptext	= "Default --mode coreboot updates COREBOOT while keeping NVRAM/SMMSTORE; external recovery: CH341A (QE=0).",
++});
++
++static const struct sm_object vtd_enable = SM_DECLARE_BOOL({
++	.flags		= CFR_OPTFLAG_RUNTIME,
++	.opt_name	= "vtd_enable",
++	.ui_name	= "Intel VT-d (IOMMU / DMAR)",
++	.ui_helptext	= "Emit ACPI DMAR table for VFIO device passthrough and interrupt remapping.",
++	.default_value	= true,
++});
++
++static const struct sm_object pcie_acs_enable = SM_DECLARE_BOOL({
++	.flags		= CFR_OPTFLAG_RUNTIME,
++	.opt_name	= "pcie_acs_enable",
++	.ui_name	= "PCIe ACS Isolation (PEG Slots)",
++	.ui_helptext	= "Enable Access Control Services on CPU PEG root ports for isolated VFIO groups.",
++	.default_value	= true,
++});
++
++static const struct sm_object primary_display = SM_DECLARE_ENUM({
++	.flags		= CFR_OPTFLAG_RUNTIME,
++	.opt_name	= "primary_display",
++	.ui_name	= "Primary Boot Display (VFIO)",
++	.ui_helptext	= "Keep Intel IGD primary for host so add-in PEG GPU stays clean for VFIO passthrough.",
++	.default_value	= 0,
++	.values		= (const struct sm_enum_value[]) {
++				{ "Intel IGD (VFIO Host)",	0 },
++				{ "PEG Discrete GPU",		1 },
++				SM_ENUM_VALUE_END },
++});
++
++static struct sm_object vfio_caps_note = SM_DECLARE_COMMENT({
++	.ui_name	= "VFIO Built-In: Above-4G MMIO (30 GiB) | ReBAR (16 GiB) | SR-IOV/Hotplug: ON | ASPM: OFF",
++	.ui_helptext	= "C216 PCH RP ACS is handled by Linux quirk; above-4G & ReBAR avoid 32-bit BAR exhaustion.",
++});
++
++static struct sm_obj_form vfio_pcie = {
++	.ui_name = "VFIO & PCIe Passthrough",
++	.obj_list = (const struct sm_object *[]) {
++		&vtd_enable,
++		&pcie_acs_enable,
++		&primary_display,
++		&peg_bifurcation,
++		&vfio_caps_note,
++		NULL
++	},
++};
++
++static struct sm_obj_form sysagent = {
++	.ui_name = "System & CPU Configuration",
++	.obj_list = (const struct sm_object *[]) {
++		&gfx_uma_size,
++		&dram_max_speed,
++		&dram_force_2t,
++		&hyper_threading,
++		&cpu_turbo,
++		&cpu_power_limit,
++		&cpu_turbo_oc,
++		&c1e_enable,
++		&sata_mode,
++		&nmi,
++		NULL
++	},
++};
++
++static struct sm_obj_form cooling_display = {
++	.ui_name = "ASUS Board Tuning, LEDs & Cooling",
++	.obj_list = (const struct sm_object *[]) {
++		&epu_mode,
++		&fan_profile,
++		&qled_enable,
++		&s3_pled_blink,
++		&fb_debug_pause,
++		NULL
++	},
++};
++
++static struct sm_obj_form onboard_devices = {
++	.ui_name = "Onboard Devices",
++	.obj_list = (const struct sm_object *[]) {
++		&audio_panel_type,
++		&ps2_port_role,
++		NULL
++	},
++};
++
++static struct sm_obj_form power = {
++	.ui_name = "Power Management",
++	.obj_list = (const struct sm_object *[]) {
++		&power_on_after_fail,
++		&wol_enable,
++		&erp_ready,
++		NULL
++	},
++};
++
++
++
++static struct sm_object hw_board_info = SM_DECLARE_COMMENT({
++	.ui_name	= "Board: ASUS P8C WS",
++});
++static struct sm_object hw_cpu_info = SM_DECLARE_COMMENT({
++	.ui_name	= "CPU: Detecting...",
++});
++static struct sm_object hw_mem_summary = SM_DECLARE_COMMENT({
++	.ui_name	= "Memory: Detecting...",
++});
++static struct sm_object hw_dimm_a1 = SM_DECLARE_COMMENT({
++	.ui_name	= "DIMM_A1 (Ch0 Slot0): Detecting...",
++});
++static struct sm_object hw_dimm_a2 = SM_DECLARE_COMMENT({
++	.ui_name	= "DIMM_A2 (Ch0 Slot1): Detecting...",
++});
++static struct sm_object hw_dimm_b1 = SM_DECLARE_COMMENT({
++	.ui_name	= "DIMM_B1 (Ch1 Slot0): Detecting...",
++});
++static struct sm_object hw_dimm_b2 = SM_DECLARE_COMMENT({
++	.ui_name	= "DIMM_B2 (Ch1 Slot1): Detecting...",
++});
++static struct sm_object hw_pcie_gfx = SM_DECLARE_COMMENT({
++	.ui_name	= "Display: Detecting...",
++});
++static struct sm_object hw_net_fw = SM_DECLARE_COMMENT({
++	.ui_name	= "LAN & FireWire: Detecting...",
++});
++static struct sm_object hw_addin_pci = SM_DECLARE_COMMENT({
++	.ui_name	= "Add-In Cards: Detecting...",
++});
++static struct sm_object hw_sata_usb = SM_DECLARE_COMMENT({
++	.ui_name	= "SATA & USB: Detecting...",
++});
++static struct sm_object hw_ports_me = SM_DECLARE_COMMENT({
++	.ui_name	= "I/O, VT-d & ME: Detecting...",
++});
++static struct sm_object hw_power_ocmr = SM_DECLARE_COMMENT({
++	.ui_name	= "Power/OCMR: Detecting...",
++});
++static struct sm_object hw_sensors = SM_DECLARE_COMMENT({
++	.ui_name	= "Sensors: Detecting...",
++});
++
++static struct sm_obj_form recovery_flash = {
++	.ui_name = "Recovery, Watchdog & Firmware Flash",
++	.obj_list = (const struct sm_object *[]) {
++		&ocmr_enable,
++		&ocmr_wdt_enable,
++		&dram_force_2t,
++		&recovery_how_note,
++		&flash_preos_note,
++		&flash_os_note,
++		NULL
++	},
++};
++
++static struct sm_obj_form hw_summary = {
++	.ui_name = "System & Hardware Information",
++	.obj_list = (const struct sm_object *[]) {
++		&hw_board_info,
++		&hw_cpu_info,
++		&hw_mem_summary,
++		&hw_dimm_a1,
++		&hw_dimm_a2,
++		&hw_dimm_b1,
++		&hw_dimm_b2,
++		&hw_pcie_gfx,
++		&hw_net_fw,
++		&hw_addin_pci,
++		&hw_sata_usb,
++		&hw_ports_me,
++		&hw_power_ocmr,
++		&hw_sensors,
++		NULL
++	},
++};
++
++static struct sm_obj_form *sm_root[] = {
++	&hw_summary,
++	&vfio_pcie,
++	&sysagent,
++	&cooling_display,
++	&onboard_devices,
++	&power,
++	&recovery_flash,
++	NULL
++};
++
++void mb_cfr_setup_menu(struct lb_cfr *cfr_root)
++{
++	const struct p8c_hw_info *hw = p8c_collect_hw_info(true);
++
++	hw_board_info.sm_comment.ui_name      = hw->board_line;
++	hw_board_info.sm_comment.ui_helptext  = hw->board_help;
++	hw_cpu_info.sm_comment.ui_name        = hw->cpu_line;
++	hw_cpu_info.sm_comment.ui_helptext    = hw->cpu_help;
++	hw_mem_summary.sm_comment.ui_name     = hw->mem_summary_line;
++	hw_mem_summary.sm_comment.ui_helptext = hw->mem_summary_help;
++	hw_dimm_a1.sm_comment.ui_name         = hw->dimm_line[0];
++	hw_dimm_a1.sm_comment.ui_helptext     = hw->dimm_help[0];
++	hw_dimm_a2.sm_comment.ui_name         = hw->dimm_line[1];
++	hw_dimm_a2.sm_comment.ui_helptext     = hw->dimm_help[1];
++	hw_dimm_b1.sm_comment.ui_name         = hw->dimm_line[2];
++	hw_dimm_b1.sm_comment.ui_helptext     = hw->dimm_help[2];
++	hw_dimm_b2.sm_comment.ui_name         = hw->dimm_line[3];
++	hw_dimm_b2.sm_comment.ui_helptext     = hw->dimm_help[3];
++	hw_pcie_gfx.sm_comment.ui_name        = hw->pcie_gfx_line;
++	hw_pcie_gfx.sm_comment.ui_helptext    = hw->pcie_gfx_help;
++	hw_net_fw.sm_comment.ui_name          = hw->net_fw_line;
++	hw_net_fw.sm_comment.ui_helptext      = hw->net_fw_help;
++	hw_addin_pci.sm_comment.ui_name       = hw->addin_pci_line;
++	hw_addin_pci.sm_comment.ui_helptext   = hw->addin_pci_help;
++	hw_sata_usb.sm_comment.ui_name        = hw->sata_usb_line;
++	hw_sata_usb.sm_comment.ui_helptext    = hw->sata_usb_help;
++	hw_ports_me.sm_comment.ui_name        = hw->ports_me_line;
++	hw_ports_me.sm_comment.ui_helptext    = hw->ports_me_help;
++	hw_power_ocmr.sm_comment.ui_name      = hw->power_ocmr_line;
++	hw_power_ocmr.sm_comment.ui_helptext  = hw->power_ocmr_help;
++	hw_sensors.sm_comment.ui_name         = hw->hwm_line;
++	hw_sensors.sm_comment.ui_helptext     = hw->hwm_help;
++
++	p8c_log_hw_info();
++	cfr_write_setup_menu(cfr_root, sm_root);
++}
++#else
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <boot/coreboot_tables.h>
++#include <drivers/option/cfr_frontend.h>
++#include <northbridge/intel/sandybridge/cfr.h>
++#include <southbridge/intel/bd82x6x/cfr.h>
++#include <superio/nuvoton/common/nuvoton.h>
++
+ #if CONFIG(USE_NATIVE_RAMINIT)
+ static struct sm_obj_form sysagent = {
+ 	.ui_name = "Graphics Configuration",
+@@ -132,3 +583,5 @@ void mb_cfr_setup_menu(struct lb_cfr *cfr_root)
+ {
+ 	cfr_write_setup_menu(cfr_root, sm_root);
+ }
++
++#endif
+diff --git a/src/mainboard/asus/p8x7x-series/dsdt.asl b/src/mainboard/asus/p8x7x-series/dsdt.asl
+index e93fe97c..336fef53 100644
+--- a/src/mainboard/asus/p8x7x-series/dsdt.asl
++++ b/src/mainboard/asus/p8x7x-series/dsdt.asl
+@@ -26,4 +26,8 @@ DefinitionBlock(
+ 		#include "variants/p8c_ws/pci.asl"
+ 		#endif
+ 	}
++
++	#if CONFIG(BOARD_ASUS_P8C_WS)
++	#include "variants/p8c_ws/wol.asl"
++	#endif
+ }
+diff --git a/src/mainboard/asus/p8x7x-series/mainboard.c b/src/mainboard/asus/p8x7x-series/mainboard.c
+index ac992f6f..71f7b628 100644
+--- a/src/mainboard/asus/p8x7x-series/mainboard.c
++++ b/src/mainboard/asus/p8x7x-series/mainboard.c
+@@ -3,8 +3,15 @@
+ #include <device/device.h>
+ #include <drivers/intel/gma/int15.h>
+ 
++void p8c_ws_mainboard_enable(struct device *dev);
++
+ static void mainboard_enable(struct device *dev)
+ {
++	if (CONFIG(BOARD_ASUS_P8C_WS)) {
++		p8c_ws_mainboard_enable(dev);
++		return;
++	}
++
+ 	install_intel_vga_int15_handler(GMA_INT15_ACTIVE_LFP_NONE,
+ 					GMA_INT15_PANEL_FIT_DEFAULT,
+ 					GMA_INT15_BOOT_DISPLAY_DEFAULT,
+diff --git a/src/mainboard/asus/p8x7x-series/variants/p8c_ws/board_init.c b/src/mainboard/asus/p8x7x-series/variants/p8c_ws/board_init.c
+new file mode 100644
+index 00000000..f87d28dc
+--- /dev/null
++++ b/src/mainboard/asus/p8x7x-series/variants/p8c_ws/board_init.c
+@@ -0,0 +1,373 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <acpi/acpi.h>
++#include <arch/io.h>
++#include <bootstate.h>
++#include <console/console.h>
++#include <cpu/x86/msr.h>
++#include <cpu/intel/model_206ax/model_206ax.h>
++#include <device/device.h>
++#include <device/pci_ops.h>
++#include <drivers/intel/gma/int15.h>
++#include <option.h>
++#include <pc80/mc146818rtc.h>
++#include <southbridge/intel/bd82x6x/pch.h>
++#include <southbridge/intel/common/lpc_def.h>
++#include <southbridge/intel/common/rcba.h>
++#include <superio/nuvoton/common/hwm.h>
++#include <superio/nuvoton/nct6776/nct6776.h>
++#include <types.h>
++#include "ocmr.h"
++
++void p8c_ws_mainboard_enable(struct device *dev);
++
++#define HWM_IOBASE	0x290
++
++/*
++ * Stock P8C WS QFanDXE NCT6776F fan banks:
++ *   Bank 1 = SYSFAN (CHA_FAN1)
++ *   Bank 2 = CPUFAN (CPU_FAN)
++ *   Bank 3 = AUXFAN0 (CHA_FAN2 / CHA_FAN3)
++ * Stock PECI0 temp source is 0x0c; SYSTIN is 0x01.
++ */
++#define BANK_SYSFAN		1
++#define BANK_CPUFAN		2
++#define BANK_AUXFAN		3
++#define NCT6776_TEMP_SRC_SYSTIN	0x01
++#define NCT6776_TEMP_SRC_PECI0	0x0c
++
++struct smartfan_profile {
++	const char *name;
++	struct nuvoton_fan_curve fans[3];
++};
++
++#define DEFINE_FAN_CURVE(_name, _bank, _t0, _t1, _t2, _t3, _d0, _d1, _d2, _d3, _su, _sd) \
++	{ \
++		.name			= (_name), \
++		.bank			= (_bank), \
++		.source			= NCT6776_TEMP_SRC_PECI0, \
++		.temp			= { (_t0), (_t1), (_t2), (_t3) }, \
++		.duty			= { \
++			NUVOTON_PERCENT_TO_DUTY(_d0), \
++			NUVOTON_PERCENT_TO_DUTY(_d1), \
++			NUVOTON_PERCENT_TO_DUTY(_d2), \
++			NUVOTON_PERCENT_TO_DUTY(_d3), \
++		}, \
++		.temp_tolerance		= 2, \
++		.step_up_time		= 1, \
++		.step_down_time		= 1, \
++		.duty_per_step_up	= (_su), \
++		.duty_per_step_down	= (_sd), \
++		.crit_temp		= 95, \
++		.crit_duty_en		= 1, \
++		.crit_duty		= 255, \
++		.crit_temp_tolerance	= 2, \
++	}
++
++static const struct smartfan_profile fan_profiles[] = {
++	[0] = {
++		.name = "Balanced",
++		.fans = {
++			/* Matches live stock 3703 Q-Fan Bank 1/3 (30-75C, 60-100%) & Bank 2 (20-80C, 25-85%) */
++			DEFINE_FAN_CURVE("CHA_FAN1", BANK_SYSFAN, 30, 75, 75, 75, 60, 100, 100, 100, 4, 2),
++			DEFINE_FAN_CURVE("CPU_FAN",  BANK_CPUFAN, 20, 80, 100, 100, 25, 85, 100, 100, 6, 3),
++			DEFINE_FAN_CURVE("CHA_FAN2", BANK_AUXFAN, 30, 75, 75, 75, 60, 100, 100, 100, 4, 2),
++		},
++	},
++	[1] = {
++		.name = "Quiet",
++		.fans = {
++			DEFINE_FAN_CURVE("CHA_FAN1", BANK_SYSFAN, 45, 62, 76, 88, 25, 38, 62, 100, 3, 2),
++			DEFINE_FAN_CURVE("CPU_FAN",  BANK_CPUFAN, 45, 60, 75, 88, 20, 35, 65, 100, 4, 2),
++			DEFINE_FAN_CURVE("CHA_FAN2", BANK_AUXFAN, 45, 62, 76, 88, 25, 38, 62, 100, 3, 2),
++		},
++	},
++	[2] = {
++		.name = "Performance",
++		.fans = {
++			DEFINE_FAN_CURVE("CHA_FAN1", BANK_SYSFAN, 35, 48, 62, 75, 50, 68, 85, 100, 6, 3),
++			DEFINE_FAN_CURVE("CPU_FAN",  BANK_CPUFAN, 35, 48, 62, 75, 45, 65, 88, 100, 8, 4),
++			DEFINE_FAN_CURVE("CHA_FAN2", BANK_AUXFAN, 35, 48, 62, 75, 50, 68, 85, 100, 6, 3),
++		},
++	},
++	[3] = {
++		.name = "Full Speed",
++		.fans = {
++			DEFINE_FAN_CURVE("CHA_FAN1", BANK_SYSFAN, 30, 35, 40, 45, 100, 100, 100, 100, 10, 5),
++			DEFINE_FAN_CURVE("CPU_FAN",  BANK_CPUFAN, 30, 35, 40, 45, 100, 100, 100, 100, 10, 5),
++			DEFINE_FAN_CURVE("CHA_FAN2", BANK_AUXFAN, 30, 35, 40, 45, 100, 100, 100, 100, 10, 5),
++		},
++	},
++};
++
++/* Control ASUS P8C WS onboard Q-LEDs (CPU=GPIO48, DRAM=GPIO39, VGA=GPIO38, BOOT=GPIO22). */
++static void p8c_set_pch_gpio_out(u8 gpio, bool high)
++{
++	const u16 gpiobase = DEFAULT_GPIOBASE;
++	const u16 base = (gpio < 32) ? gpiobase : (gpiobase + 0x30);
++	const u32 mask = 1U << (gpio & 31);
++
++	outl(inl(base + 0x00) | mask, base + 0x00);
++	outl(inl(base + 0x04) & ~mask, base + 0x04);
++	if (high)
++		outl(inl(base + 0x08 + (gpio < 32 ? 4 : 0)) | mask,
++		     base + 0x08 + (gpio < 32 ? 4 : 0));
++	else
++		outl(inl(base + 0x08 + (gpio < 32 ? 4 : 0)) & ~mask,
++		     base + 0x08 + (gpio < 32 ? 4 : 0));
++}
++
++static void p8c_qleds_all_off(void)
++{
++	p8c_set_pch_gpio_out(48, false);
++	p8c_set_pch_gpio_out(39, false);
++	p8c_set_pch_gpio_out(38, false);
++	p8c_set_pch_gpio_out(22, false);
++}
++
++static void p8c_qled_stage_vga(void *arg)
++{
++	if (acpi_is_wakeup_s3())
++		return;
++	if (!get_uint_option("qled_enable", 1)) {
++		p8c_qleds_all_off();
++		return;
++	}
++	p8c_set_pch_gpio_out(39, false); /* DRAM_LED off */
++	p8c_set_pch_gpio_out(38, true);  /* VGA_LED on during device/GMA init */
++}
++
++BOOT_STATE_INIT_ENTRY(BS_DEV_INIT, BS_ON_ENTRY, p8c_qled_stage_vga, NULL);
++
++static void nct6776_hwm_board_init(u8 tjmax)
++{
++	u8 cr46;
++
++	nuvoton_hwm_set_sensor_type(HWM_IOBASE, NUVOTON_TEMP_SRC_SYSTIN,
++				    NUVOTON_TEMP_SENSOR_THERMISTOR);
++	nuvoton_hwm_set_sensor_type(HWM_IOBASE, NUVOTON_TEMP_SRC_CPUTIN,
++				    NUVOTON_TEMP_SENSOR_THERMISTOR);
++	nuvoton_hwm_set_sensor_type(HWM_IOBASE, NUVOTON_TEMP_SRC_AUXTIN0,
++				    NUVOTON_TEMP_SENSOR_THERMISTOR);
++
++	/* Bank 0: VBAT monitoring, PWM output mode, stock CR 0xae bit 0 fan-sense enable */
++	nuvoton_hwm_select_bank(HWM_IOBASE, 0);
++	pnp_write_hwm5_index(HWM_IOBASE, 0x5d,
++			     pnp_read_hwm5_index(HWM_IOBASE, 0x5d) | 0x01);
++	pnp_write_hwm5_index(HWM_IOBASE, 0x04,
++			     pnp_read_hwm5_index(HWM_IOBASE, 0x04) & ~0x07);
++	pnp_write_hwm5_index(HWM_IOBASE, 0xae,
++			     pnp_read_hwm5_index(HWM_IOBASE, 0xae) | 0x01);
++
++	/* PECI Agent 0 */
++	nuvoton_hwm_enable_peci(HWM_IOBASE, tjmax);
++	nuvoton_hwm_select_bank(HWM_IOBASE, 7);
++	pnp_write_hwm5_index(HWM_IOBASE, 0x01, 0x95);
++
++	/* Bank 6: stock ASUS HWM mux & SMIOVT routing (SYSTIN / PECI0) */
++	nuvoton_hwm_select_bank(HWM_IOBASE, 6);
++	pnp_write_hwm5_index(HWM_IOBASE, 0x00, 0x00);
++	pnp_write_hwm5_index(HWM_IOBASE, 0x01,
++			     pnp_read_hwm5_index(HWM_IOBASE, 0x01) & ~0x0f);
++	pnp_write_hwm5_index(HWM_IOBASE, 0x21, NCT6776_TEMP_SRC_SYSTIN);
++	pnp_write_hwm5_index(HWM_IOBASE, 0x22, NCT6776_TEMP_SRC_PECI0);
++	pnp_write_hwm5_index(HWM_IOBASE, 0x23, NCT6776_TEMP_SRC_SYSTIN);
++	pnp_write_hwm5_index(HWM_IOBASE, 0x24, NCT6776_TEMP_SRC_SYSTIN);
++	pnp_write_hwm5_index(HWM_IOBASE, 0x25, NCT6776_TEMP_SRC_SYSTIN);
++	pnp_write_hwm5_index(HWM_IOBASE, 0x26, NCT6776_TEMP_SRC_SYSTIN);
++
++	/* Bank 0 / 1 / 2 / 5: P8C WS voltage and thermal alarm thresholds */
++	nuvoton_hwm_select_bank(HWM_IOBASE, 0);
++	pnp_write_hwm5_index(HWM_IOBASE, 0x2b, 0xc8); /* in0 Vcore (1.0x) high: 1.600 V */
++	pnp_write_hwm5_index(HWM_IOBASE, 0x2c, 0x32); /* in0 Vcore (1.0x) low:  0.400 V */
++	pnp_write_hwm5_index(HWM_IOBASE, 0x2d, 0x90); /* in1 +12V (12.0x) high: 1.152 V */
++	pnp_write_hwm5_index(HWM_IOBASE, 0x2e, 0x58); /* in1 +12V (12.0x) low:  0.704 V */
++	pnp_write_hwm5_index(HWM_IOBASE, 0x2f, 0xe8); /* in2 AVCC (2.0x) high:  3.712 V */
++	pnp_write_hwm5_index(HWM_IOBASE, 0x30, 0xb8); /* in2 AVCC (2.0x) low:   2.944 V */
++	pnp_write_hwm5_index(HWM_IOBASE, 0x31, 0xe8); /* in3 +3.3V (2.0x) high: 3.712 V */
++	pnp_write_hwm5_index(HWM_IOBASE, 0x32, 0xb8); /* in3 +3.3V (2.0x) low:  2.944 V */
++	pnp_write_hwm5_index(HWM_IOBASE, 0x33, 0x90); /* in4 +5V (5.0x) high:   1.152 V (5.76 V) */
++	pnp_write_hwm5_index(HWM_IOBASE, 0x34, 0x68); /* in4 +5V (5.0x) low:    0.832 V (4.16 V) */
++	pnp_write_hwm5_index(HWM_IOBASE, 0x35, 0xff); /* in5 unused on P8C WS */
++	pnp_write_hwm5_index(HWM_IOBASE, 0x36, 0x00);
++	pnp_write_hwm5_index(HWM_IOBASE, 0x37, 0xff); /* in6 unused/aux on P8C WS */
++	pnp_write_hwm5_index(HWM_IOBASE, 0x38, 0x00);
++	pnp_write_hwm5_index(HWM_IOBASE, 0x39, 75);
++	pnp_write_hwm5_index(HWM_IOBASE, 0x3a, 70);
++
++	nuvoton_hwm_select_bank(HWM_IOBASE, BANK_SYSFAN);
++	pnp_write_hwm5_index(HWM_IOBASE, 0x55, 85);
++	pnp_write_hwm5_index(HWM_IOBASE, 0x56, 0x00);
++	pnp_write_hwm5_index(HWM_IOBASE, 0x53, 80);
++	pnp_write_hwm5_index(HWM_IOBASE, 0x54, 0x00);
++
++	nuvoton_hwm_select_bank(HWM_IOBASE, BANK_CPUFAN);
++	pnp_write_hwm5_index(HWM_IOBASE, 0x55, 75);
++	pnp_write_hwm5_index(HWM_IOBASE, 0x56, 0x00);
++	pnp_write_hwm5_index(HWM_IOBASE, 0x53, 70);
++	pnp_write_hwm5_index(HWM_IOBASE, 0x54, 0x00);
++
++	nuvoton_hwm_select_bank(HWM_IOBASE, 5);
++	pnp_write_hwm5_index(HWM_IOBASE, 0x54, 0xe8);
++	pnp_write_hwm5_index(HWM_IOBASE, 0x55, 0xb8);
++	pnp_write_hwm5_index(HWM_IOBASE, 0x56, 0xe8);
++	pnp_write_hwm5_index(HWM_IOBASE, 0x57, 0x96);
++
++	/* Clear stale chassis intrusion latches */
++	nuvoton_hwm_select_bank(HWM_IOBASE, 0);
++	cr46 = pnp_read_hwm5_index(HWM_IOBASE, 0x46);
++	pnp_write_hwm5_index(HWM_IOBASE, 0x46, cr46 | 0xc0);
++	pnp_write_hwm5_index(HWM_IOBASE, 0x46, cr46 & ~0xc0);
++}
++
++static inline void sio_write(u16 port, u8 reg, u8 val)
++{
++	outb(reg, port);
++	outb(val, port + 1);
++}
++
++static inline u8 sio_read(u16 port, u8 reg)
++{
++	outb(reg, port);
++	return inb(port + 1);
++}
++
++static void configure_erp_ready(void)
++{
++	const u16 port = CONFIG_SUPERIO_NUVOTON_PNP_BASE;
++	const bool erp = get_uint_option("erp_ready", 0);
++
++	outb(0x87, port);
++	outb(0x87, port);
++	sio_write(port, 0x07, 0x16); /* LDN 0x16: Deep Sleep */
++	sio_write(port, 0x30, (sio_read(port, 0x30) & ~0x01) | (erp ? 0x01 : 0x00));
++	sio_write(port, 0xe2, 0x0a);
++	outb(0xaa, port);
++
++	printk(BIOS_INFO, "SIO: NCT6776F ErP Ready (LDN 0x16) %s\n",
++	       erp ? "enabled" : "disabled");
++}
++
++static void configure_cpu_turbo(void)
++{
++	const bool turbo_en = get_uint_option("cpu_turbo", 1);
++	msr_t misc = rdmsr(IA32_MISC_ENABLE);
++	msr_t pinfo = rdmsr(MSR_PLATFORM_INFO);
++
++	/* Bit 38 in IA32_MISC_ENABLE disables Intel Turbo Boost when set */
++	if (turbo_en)
++		misc.hi &= ~(1U << (38 - 32));
++	else
++		misc.hi |= (1U << (38 - 32));
++	wrmsr(IA32_MISC_ENABLE, misc);
++	printk(BIOS_INFO, "CPU: Turbo Boost %s (max non-turbo=%u00 MHz)\n",
++	       turbo_en ? "enabled" : "disabled", (pinfo.lo >> 8) & 0xff);
++}
++
++static void p8c_late_init(void *arg)
++{
++	u8 tjmax = (rdmsr(MSR_TEMPERATURE_TARGET).lo >> 16) & 0xff;
++	unsigned int profile = get_uint_option("fan_profile", 0);
++
++	if (!tjmax)
++		tjmax = 105;
++	if (profile >= ARRAY_SIZE(fan_profiles))
++		profile = 0;
++
++	nct6776_hwm_board_init(tjmax);
++	printk(BIOS_INFO, "HWM: SmartFan IV '%s' (TjMax=%u C)\n",
++	       fan_profiles[profile].name, tjmax);
++	for (size_t i = 0; i < ARRAY_SIZE(fan_profiles[profile].fans); i++)
++		nuvoton_hwm_configure_fan(HWM_IOBASE, &fan_profiles[profile].fans[i]);
++	nuvoton_hwm_select_bank(HWM_IOBASE, 0);
++
++	/* Disarm PCH TCO boot watchdog before fb_console wait and before TCO_LOCK in SMM finalize */
++	outw(inw(DEFAULT_PMBASE + TCO1_CNT) | TCO_TMR_HLT, DEFAULT_PMBASE + TCO1_CNT);
++	RCBA32(GCS) |= (1U << 5);
++	outw(1 << 3, DEFAULT_PMBASE + TCO1_STS);
++	outw(TCO2_STS_SECOND_TO, DEFAULT_PMBASE + TCO2_STS);
++	printk(BIOS_INFO, "OCMR: PCH TCO boot watchdog disarmed cleanly (POST passed)\n");
++
++	configure_erp_ready();
++	configure_cpu_turbo();
++
++	struct device *lpc = pcidev_on_root(0x1f, 0);
++	if (lpc) {
++		u16 pmcon1 = pci_read_config16(lpc, GEN_PMCON_1);
++		pmcon1 &= ~(3 << 2); /* Keep CLKOUT_PCI1 free-running for Port 80h header */
++		pci_write_config16(lpc, GEN_PMCON_1, pmcon1);
++
++		u16 lpc_en = pci_read_config16(lpc, LPC_EN);
++		lpc_en |= LPT_LPC_EN | COMA_LPC_EN;
++		pci_write_config16(lpc, LPC_EN, lpc_en);
++
++		u16 lpc_io_dec = pci_read_config16(lpc, LPC_IO_DEC);
++		lpc_io_dec &= ~((0x3 << 8) | (0x7 << 0)); /* LPT1=0x378, COM1=0x3f8 */
++		pci_write_config16(lpc, LPC_IO_DEC, lpc_io_dec);
++
++		if (!(RCBA32(GCS) & 0x1))
++			RCBA32(GCS) &= ~0x04; /* Route Port 80h to LPC */
++
++		printk(BIOS_INFO,
++		       "LPC: GEN_PMCON_1=0x%04x RCBA_GCS=0x%08x LPC_EN=0x%04x LPC_IO_DEC=0x%04x\n",
++		       pci_read_config16(lpc, GEN_PMCON_1),
++		       RCBA32(GCS),
++		       pci_read_config16(lpc, LPC_EN),
++		       pci_read_config16(lpc, LPC_IO_DEC));
++	}
++
++	if (acpi_is_wakeup_s3()) {
++		/* Stop S3 GPO_BLINK on PLED (GPIO27) so power LED returns solid ON */
++		outl(inl(DEFAULT_GPIOBASE + 0x18) & ~(1U << 27), DEFAULT_GPIOBASE + 0x18);
++	} else if (get_uint_option("qled_enable", 1)) {
++		p8c_set_pch_gpio_out(38, false); /* VGA_LED off */
++		p8c_set_pch_gpio_out(22, true);  /* BOOT_DEVICE_LED on until payload jump */
++	} else {
++		p8c_qleds_all_off();
++	}
++
++	static const char *const epu_names[] = { "Balanced", "Performance", "Power Saving" };
++	static const u8 epu_epb[] = { 6, 0, 15 };
++	unsigned int epu = get_uint_option("epu_mode", 0);
++	if (epu >= ARRAY_SIZE(epu_names))
++		epu = 0;
++
++	printk(BIOS_INFO,
++	       "ASUS: Q-LED=%u S3_PLED_Blink=%u EPU=%s(EPB=%u) C1E=%u VT-d=%u PEG_ACS=%u PrimaryDisplay=%s\n",
++	       get_uint_option("qled_enable", 1),
++	       get_uint_option("s3_pled_blink", 1),
++	       epu_names[epu], epu_epb[epu],
++	       get_uint_option("c1e_enable", 1),
++	       get_uint_option("vtd_enable", 1),
++	       get_uint_option("pcie_acs_enable", 1),
++	       get_uint_option("primary_display", 0) ? "PEG" : "IGD");
++}
++
++static void p8c_qleds_payload_off(void *arg)
++{
++	p8c_qleds_all_off();
++	/* Commit clean POST: reset boot-failure counter and clear temporary OCMR active flag */
++	cmos_write(OCMR_MAGIC, CMOS_OCMR_STATE);
++}
++
++BOOT_STATE_INIT_ENTRY(BS_POST_DEVICE, BS_ON_EXIT, p8c_late_init, NULL);
++BOOT_STATE_INIT_ENTRY(BS_PAYLOAD_LOAD, BS_ON_EXIT, p8c_qleds_payload_off, NULL);
++
++void p8c_ws_mainboard_enable(struct device *dev)
++{
++	unsigned int peg_mode = p8c_ocmr_is_active() ? 0 : get_uint_option("peg_bifurcation", 0);
++	struct device *peg11 = pcidev_on_root(1, 1);
++	struct device *peg12 = pcidev_on_root(1, 2);
++
++	if (peg_mode == 1 && peg11)
++		peg11->enabled = 0;
++	if (peg_mode != 3 && peg12)
++		peg12->enabled = 0;
++
++	if (CONFIG(INTEL_INT15)) {
++		install_intel_vga_int15_handler(GMA_INT15_ACTIVE_LFP_NONE,
++						GMA_INT15_PANEL_FIT_DEFAULT,
++						GMA_INT15_BOOT_DISPLAY_CRT |
++						GMA_INT15_BOOT_DISPLAY_EFP, 0);
++	}
++}
+diff --git a/src/mainboard/asus/p8x7x-series/variants/p8c_ws/cmos.default b/src/mainboard/asus/p8x7x-series/variants/p8c_ws/cmos.default
+index 08b17280..fbf602b2 100644
+--- a/src/mainboard/asus/p8x7x-series/variants/p8c_ws/cmos.default
++++ b/src/mainboard/asus/p8x7x-series/variants/p8c_ws/cmos.default
+@@ -1,9 +1,32 @@
+ ## SPDX-License-Identifier: GPL-2.0-only
+ 
+ boot_option=Fallback
+-debug_level=Debug
++debug_level=Info
+ nmi=Disable
+ power_on_after_fail=Disable
+ sata_mode=AHCI
+ gfx_uma_size=64M
+ hyper_threading=Enable
++cpu_turbo=Enable
++wol_enable=Enable
++erp_ready=Disable
++audio_panel_type=HD
++ps2_port_role=Keyboard
++dram_max_speed=Auto
++peg_bifurcation=Auto
++fan_profile=Balanced
++fb_debug_pause=3s
++me_state=Normal
++me_state_prev=Normal
++qled_enable=Enable
++s3_pled_blink=Enable
++epu_mode=Balanced
++vtd_enable=Enable
++pcie_acs_enable=Enable
++primary_display=IGD_VFIO
++c1e_enable=Enable
++ocmr_enable=Enable
++ocmr_wdt_enable=Enable
++cpu_power_limit=Stock_TDP
++cpu_turbo_oc=Stock
++dram_force_2t=Disable
+diff --git a/src/mainboard/asus/p8x7x-series/variants/p8c_ws/cmos.layout b/src/mainboard/asus/p8x7x-series/variants/p8c_ws/cmos.layout
+index 6928f56c..a92438e4 100644
+--- a/src/mainboard/asus/p8x7x-series/variants/p8c_ws/cmos.layout
++++ b/src/mainboard/asus/p8x7x-series/variants/p8c_ws/cmos.layout
+@@ -1,11 +1,9 @@
+ ## SPDX-License-Identifier: GPL-2.0-only
+ 
+-# -----------------------------------------------------------------
+ entries
+ 
+ # -----------------------------------------------------------------
+ 0	120	r	0	reserved_memory
+-
+ # -----------------------------------------------------------------
+ # RTC_BOOT_BYTE (coreboot hardcoded)
+ 384	1	e	2	boot_option
+@@ -15,35 +13,57 @@ entries
+ # coreboot config options: console
+ 395	4	e	3	debug_level
+ 
+-# coreboot config options: southbridge
++# coreboot config options: southbridge & ME
+ 408	1	e	1	nmi
+-
+ 409	2	e	4	power_on_after_fail
+ 411	2	e	5	sata_mode
+ 
+ # coreboot config options: northbridge
+ 416	5	e	6	gfx_uma_size
+ 
+-# coreboot config options: cpu
++# coreboot config options: cpu & board options
+ 427	1	e	1	hyper_threading
++428	1	e	1	cpu_turbo
++429	1	e	1	wol_enable
++430	1	e	1	erp_ready
++431	1	e	7	audio_panel_type
++432	2	e	8	ps2_port_role
++434	2	e	9	dram_max_speed
++436	2	e	10	peg_bifurcation
++438	2	e	11	fan_profile
++440	2	e	12	fb_debug_pause
++442	2	e	13	me_state
++444	2	e	13	me_state_prev
++446	1	e	1	qled_enable
++447	1	e	1	s3_pled_blink
++448	2	e	14	epu_mode
++450	1	e	1	vtd_enable
++451	1	e	1	pcie_acs_enable
++452	1	e	15	primary_display
++453	1	e	1	c1e_enable
++454	1	e	1	ocmr_enable
++455	1	e	1	ocmr_wdt_enable
++456	3	e	16	cpu_power_limit
++459	3	e	17	cpu_turbo_oc
++462	1	e	1	dram_force_2t
++
++# Unchecksummed OCMR recovery scratchpad (bytes 0x6c..0x6d; outside CMOS_POST 0x70..0x7a)
++864	8	r	0	ocmr_state
++872	8	r	0	ocmr_reason
+ 
+ # coreboot config options: check sums
+ 984	16	h	0	check_sum
+ 
+ # -----------------------------------------------------------------
+-
+ enumerations
+ #ID	value	text
+ 
+-# Generic on/off enum
+ 1	0	Disable
+ 1	1	Enable
+ 
+-# boot_option
+ 2	0	Fallback
+ 2	1	Normal
+ 
+-# debug_level
+ 3	0	Emergency
+ 3	1	Alert
+ 3	2	Critical
+@@ -54,17 +74,14 @@ enumerations
+ 3	7	Debug
+ 3	8	Spew
+ 
+-# power_on_after_fail
+ 4	0	Disable
+ 4	1	Enable
+ 4	2	Keep
+ 
+-# sata_mode
+ 5	0	AHCI
+ 5	1	Compatible
+ 5	2	Legacy
+ 
+-# gfx_uma_size (Intel IGP Video RAM size)
+ 6	0	32M
+ 6	1	64M
+ 6	2	96M
+@@ -82,7 +99,57 @@ enumerations
+ 6	14	480M
+ 6	15	512M
+ 
++7	0	HD
++7	1	AC97
++
++8	0	Keyboard
++8	1	Mouse
++8	2	Auto
++
++9	0	Auto
++9	1	DDR3_1600
++9	2	DDR3_1333
++9	3	DDR3_1066
++
++10	0	Auto
++10	1	Force_1x16
++10	2	2x8
++10	3	1x8_2x4
++
++11	0	Balanced
++11	1	Quiet
++11	2	Performance
++11	3	Full_Speed
++
++12	0	0s
++12	1	3s
++12	2	5s
++12	3	10s
++
++13	0	Normal
++13	1	Disabled
++
++14	0	Balanced
++14	1	Performance
++14	2	Power_Saving
++
++15	0	IGD_VFIO
++15	1	PEG_Discrete
++
++16	0	Stock_TDP
++16	1	Sustained_95W
++16	2	Workstation_125W
++16	3	Eco_45W
++16	4	LowPower_35W
++
++17	0	Stock
++17	1	Plus_200MHz
++17	2	Plus_400MHz
++17	3	Plus_600MHz
++17	4	AllCore_4000MHz
++17	5	AllCore_4200MHz
++
+ # -----------------------------------------------------------------
+ checksums
+ 
+-checksum 392 431 984
++checksum 392 471 984
+diff --git a/src/mainboard/asus/p8x7x-series/variants/p8c_ws/early_init.c b/src/mainboard/asus/p8x7x-series/variants/p8c_ws/early_init.c
+index ae3a3633..b7915be4 100644
+--- a/src/mainboard/asus/p8x7x-series/variants/p8c_ws/early_init.c
++++ b/src/mainboard/asus/p8x7x-series/variants/p8c_ws/early_init.c
+@@ -1,26 +1,53 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ 
++#include <arch/io.h>
+ #include <bootblock_common.h>
++#include <console/console.h>
++#include <delay.h>
++#include <device/mmio.h>
+ #include <device/pnp_ops.h>
++#include <option.h>
++#include <pc80/mc146818rtc.h>
++#include <northbridge/intel/sandybridge/sandybridge.h>
++#include <southbridge/intel/bd82x6x/pch.h>
++#include <southbridge/intel/common/lpc_def.h>
++#include <southbridge/intel/common/rcba.h>
+ #include <superio/nuvoton/common/nuvoton.h>
+ #include <superio/nuvoton/nct6776/nct6776.h>
++#include "ocmr.h"
+ 
+ #define GLOBAL_DEV PNP_DEV(CONFIG_SUPERIO_NUVOTON_PNP_BASE, 0)
++#define PP_DEV     PNP_DEV(CONFIG_SUPERIO_NUVOTON_PNP_BASE, NCT6776_PP)
+ #define SERIAL_DEV PNP_DEV(CONFIG_SUPERIO_NUVOTON_PNP_BASE, NCT6776_SP1)
+ #define ACPI_DEV   PNP_DEV(CONFIG_SUPERIO_NUVOTON_PNP_BASE, NCT6776_ACPI)
+ 
+-void bootblock_mainboard_early_init(void)
++static void p8c_sio_pinmux_and_lpt(void)
+ {
+-	nuvoton_pnp_enter_conf_state(GLOBAL_DEV);
+-
+-	/* Select SIO pin states */
++	/* Stock ASUS P8C WS 3703 NCT6776F Global pinmux state */
+ 	pnp_write_config(GLOBAL_DEV, 0x1a, 0xc8);
+ 	pnp_write_config(GLOBAL_DEV, 0x1b, 0x0e);
+ 	pnp_write_config(GLOBAL_DEV, 0x1c, 0x83);
+ 	pnp_write_config(GLOBAL_DEV, 0x24, 0x20);
+ 	pnp_write_config(GLOBAL_DEV, 0x27, 0x10);
+ 	pnp_write_config(GLOBAL_DEV, 0x2a, 0x68);
+-	pnp_write_config(GLOBAL_DEV, 0x2c, 0x00);
++	pnp_write_config(GLOBAL_DEV, 0x2c, 0x80);
++
++	/* Enable LPT1 (LDN 0x01) at 0x378, IRQ 5, no DMA, Printer mode */
++	pnp_set_logical_device(PP_DEV);
++	pnp_write_config(PP_DEV, 0x30, 0x00);
++	pnp_write_config(PP_DEV, 0x60, 0x03);
++	pnp_write_config(PP_DEV, 0x61, 0x78);
++	pnp_write_config(PP_DEV, 0x70, 0x05);
++	pnp_write_config(PP_DEV, 0x74, 0x04);
++	pnp_write_config(PP_DEV, 0xf0, 0x3c);
++	pnp_write_config(PP_DEV, 0x30, 0x01);
++}
++
++void bootblock_mainboard_early_init(void)
++{
++	nuvoton_pnp_enter_conf_state(GLOBAL_DEV);
++
++	p8c_sio_pinmux_and_lpt();
+ 
+ 	/* Power RAM in S3 */
+ 	pnp_set_logical_device(ACPI_DEV);
+@@ -33,3 +60,94 @@ void bootblock_mainboard_early_init(void)
+ 	/* Enable UART */
+ 	nuvoton_enable_serial(SERIAL_DEV, CONFIG_TTYS0_BASE);
+ }
++
++#if defined(__ROMSTAGE__)
++/*
++ * Super I/O logical devices reset on PLTRST# (including CF9 resets and S3
++ * resume), so restore pin-muxing and LPT1 alongside early DRAM Q-LED status.
++ */
++void mainboard_early_init(bool s3resume)
++{
++	nuvoton_pnp_enter_conf_state(GLOBAL_DEV);
++	p8c_sio_pinmux_and_lpt();
++	nuvoton_pnp_exit_conf_state(GLOBAL_DEV);
++
++	const u16 gpiobase = DEFAULT_GPIOBASE;
++	const u32 cpu_mask = 1U << (48 - 32);
++	const u32 dram_mask = 1U << (39 - 32);
++
++	/* Extinguish active-low Hi-Z CPU_LED (PCH GPIO48) once CPU reaches romstage */
++	outl(inl(gpiobase + 0x30) | cpu_mask | dram_mask, gpiobase + 0x30);
++	outl(inl(gpiobase + 0x34) & ~(cpu_mask | dram_mask), gpiobase + 0x34);
++	outl(inl(gpiobase + 0x38) & ~cpu_mask, gpiobase + 0x38);
++
++	const bool qled = !s3resume && get_uint_option("qled_enable", 1);
++
++	/* Signal DRAM training phase on DRAM_LED (PCH GPIO39 active-high) unless Q-LED disabled */
++	if (qled)
++		outl(inl(gpiobase + 0x38) | dram_mask, gpiobase + 0x38);
++	else
++		outl(inl(gpiobase + 0x38) & ~dram_mask, gpiobase + 0x38);
++
++	if (!s3resume) {
++		const u16 pmbase = DEFAULT_PMBASE;
++		const u16 pm1_sts = inw(pmbase + PM1_STS);
++		const u16 tco2_sts = inw(pmbase + TCO2_STS);
++		const bool ram_retry = (((mchbar_read32(SSKPD_HI) >> 16) & 0xff0U) == 0xa50U);
++		const u8 st = cmos_read(CMOS_OCMR_STATE);
++		const u8 fails = ((st & OCMR_MAGIC_MASK) == OCMR_MAGIC) ? (st & OCMR_FAIL_MASK) : 0;
++		u8 reason = 0;
++
++		if (tco2_sts & TCO2_STS_SECOND_TO) {
++			reason |= OCMR_REASON_TCO;
++			outw(TCO2_STS_SECOND_TO, pmbase + TCO2_STS);
++		}
++		if (pm1_sts & PRBTNOR_STS) {
++			reason |= OCMR_REASON_PRBTNOR;
++			outw(PRBTNOR_STS, pmbase + PM1_STS);
++		}
++		if (!ram_retry && fails >= 2)
++			reason |= OCMR_REASON_BOOTLOOP;
++
++		const bool ocmr_en = !!get_uint_option("ocmr_enable", 1);
++		const bool wdt_en = !!get_uint_option("ocmr_wdt_enable", 1);
++
++		if (ocmr_en && reason) {
++			cmos_write(OCMR_MAGIC | OCMR_FLAG_ACTIVE | 1, CMOS_OCMR_STATE);
++			cmos_write(reason, CMOS_OCMR_REASON);
++			if (qled) {
++				for (int i = 0; i < 3; i++) {
++					outl(inl(gpiobase + 0x38) & ~dram_mask, gpiobase + 0x38);
++					mdelay(120);
++					outl(inl(gpiobase + 0x38) | dram_mask, gpiobase + 0x38);
++					mdelay(120);
++				}
++			}
++			printk(BIOS_WARNING,
++			       "OCMR: MemOK! safe-mode recovery ACTIVE (reason=0x%x:%s%s%s) - forcing DDR3-1333 2T & safe defaults\n",
++			       reason,
++			       (reason & OCMR_REASON_TCO) ? " TCO" : "",
++			       (reason & OCMR_REASON_PRBTNOR) ? " 4S_BTN" : "",
++			       (reason & OCMR_REASON_BOOTLOOP) ? " BOOTLOOP" : "");
++		} else if (ocmr_en) {
++			u8 next_fails = ram_retry ? fails : ((fails < 3) ? (fails + 1) : 3);
++			cmos_write(OCMR_MAGIC | next_fails, CMOS_OCMR_STATE);
++			cmos_write(0, CMOS_OCMR_REASON);
++		} else {
++			cmos_write(OCMR_MAGIC, CMOS_OCMR_STATE);
++			cmos_write(0, CMOS_OCMR_REASON);
++		}
++
++		if (ocmr_en && wdt_en) {
++			/* Arm PCH TCO watchdog (~24s = 2 x 20 x 0.6s); disarmed in p8c_late_init */
++			outw(1 << 3, pmbase + TCO1_STS);
++			outw(TCO2_STS_SECOND_TO, pmbase + TCO2_STS);
++			outw((inw(pmbase + 0x72) & ~0x03ffU) | 20U, pmbase + 0x72);
++			outw(0x01, pmbase + 0x60);
++			RCBA32(GCS) &= ~(1U << 5);
++			outw(inw(pmbase + TCO1_CNT) & ~TCO_TMR_HLT, pmbase + TCO1_CNT);
++			printk(BIOS_INFO, "OCMR: PCH TCO boot watchdog armed (~24s timeout)\n");
++		}
++	}
++}
++#endif
+diff --git a/src/mainboard/asus/p8x7x-series/variants/p8c_ws/fb_console.c b/src/mainboard/asus/p8x7x-series/variants/p8c_ws/fb_console.c
+new file mode 100644
+index 00000000..bb089bec
+--- /dev/null
++++ b/src/mainboard/asus/p8x7x-series/variants/p8c_ws/fb_console.c
+@@ -0,0 +1,403 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <acpi/acpi.h>
++#include <boot/coreboot_tables.h>
++#include <bootstate.h>
++#include <cbmem.h>
++#include <commonlib/bsd/cbmem_id.h>
++#include <console/console.h>
++#include <delay.h>
++#include <option.h>
++#include <stdio.h>
++#include <stdint.h>
++#include <string.h>
++#include <types.h>
++
++#include "hw_info.h"
++
++#define FONT_W		8
++#define FONT_H		16
++#define PAD_X		12
++#define PAD_Y		10
++#define MAX_LINES	80
++#define MAX_COLS	200
++
++struct cbmem_cons_buf {
++	u32 size;
++	u32 cursor;
++	u8  body[];
++} __packed;
++
++struct fb_log_line {
++	char text[MAX_COLS];
++	u32 color;
++};
++
++static struct fb_log_line log_lines[MAX_LINES];
++
++/* Printable ASCII 0x20..0x7f glyphs extracted from src/drivers/pc80/vga/vga_font_8x16.c */
++static const uint8_t font_8x16[96][16] = {
++	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, /* 0x20   */
++	{ 0x00, 0x00, 0x18, 0x3c, 0x3c, 0x3c, 0x18, 0x18, 0x18, 0x00, 0x18, 0x18, 0x00, 0x00, 0x00, 0x00 }, /* 0x21 ! */
++	{ 0x00, 0x66, 0x66, 0x66, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, /* 0x22 " */
++	{ 0x00, 0x00, 0x00, 0x6c, 0x6c, 0xfe, 0x6c, 0x6c, 0x6c, 0xfe, 0x6c, 0x6c, 0x00, 0x00, 0x00, 0x00 }, /* 0x23 # */
++	{ 0x18, 0x18, 0x7c, 0xc6, 0xc2, 0xc0, 0x7c, 0x06, 0x06, 0x86, 0xc6, 0x7c, 0x18, 0x18, 0x00, 0x00 }, /* 0x24 $ */
++	{ 0x00, 0x00, 0x00, 0x00, 0xc2, 0xc6, 0x0c, 0x18, 0x30, 0x60, 0xc6, 0x86, 0x00, 0x00, 0x00, 0x00 }, /* 0x25 % */
++	{ 0x00, 0x00, 0x38, 0x6c, 0x6c, 0x38, 0x76, 0xdc, 0xcc, 0xcc, 0xcc, 0x76, 0x00, 0x00, 0x00, 0x00 }, /* 0x26 & */
++	{ 0x00, 0x30, 0x30, 0x30, 0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, /* 0x27 ' */
++	{ 0x00, 0x00, 0x0c, 0x18, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x18, 0x0c, 0x00, 0x00, 0x00, 0x00 }, /* 0x28 ( */
++	{ 0x00, 0x00, 0x30, 0x18, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x18, 0x30, 0x00, 0x00, 0x00, 0x00 }, /* 0x29 ) */
++	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x66, 0x3c, 0xff, 0x3c, 0x66, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, /* 0x2a * */
++	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x7e, 0x18, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, /* 0x2b + */
++	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x18, 0x30, 0x00, 0x00, 0x00 }, /* 0x2c , */
++	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfe, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, /* 0x2d - */
++	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x00, 0x00, 0x00, 0x00 }, /* 0x2e . */
++	{ 0x00, 0x00, 0x00, 0x00, 0x02, 0x06, 0x0c, 0x18, 0x30, 0x60, 0xc0, 0x80, 0x00, 0x00, 0x00, 0x00 }, /* 0x2f 0x2f */
++	{ 0x00, 0x00, 0x38, 0x6c, 0xc6, 0xc6, 0xd6, 0xd6, 0xc6, 0xc6, 0x6c, 0x38, 0x00, 0x00, 0x00, 0x00 }, /* 0x30 0 */
++	{ 0x00, 0x00, 0x18, 0x38, 0x78, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x7e, 0x00, 0x00, 0x00, 0x00 }, /* 0x31 1 */
++	{ 0x00, 0x00, 0x7c, 0xc6, 0x06, 0x0c, 0x18, 0x30, 0x60, 0xc0, 0xc6, 0xfe, 0x00, 0x00, 0x00, 0x00 }, /* 0x32 2 */
++	{ 0x00, 0x00, 0x7c, 0xc6, 0x06, 0x06, 0x3c, 0x06, 0x06, 0x06, 0xc6, 0x7c, 0x00, 0x00, 0x00, 0x00 }, /* 0x33 3 */
++	{ 0x00, 0x00, 0x0c, 0x1c, 0x3c, 0x6c, 0xcc, 0xfe, 0x0c, 0x0c, 0x0c, 0x1e, 0x00, 0x00, 0x00, 0x00 }, /* 0x34 4 */
++	{ 0x00, 0x00, 0xfe, 0xc0, 0xc0, 0xc0, 0xfc, 0x06, 0x06, 0x06, 0xc6, 0x7c, 0x00, 0x00, 0x00, 0x00 }, /* 0x35 5 */
++	{ 0x00, 0x00, 0x38, 0x60, 0xc0, 0xc0, 0xfc, 0xc6, 0xc6, 0xc6, 0xc6, 0x7c, 0x00, 0x00, 0x00, 0x00 }, /* 0x36 6 */
++	{ 0x00, 0x00, 0xfe, 0xc6, 0x06, 0x06, 0x0c, 0x18, 0x30, 0x30, 0x30, 0x30, 0x00, 0x00, 0x00, 0x00 }, /* 0x37 7 */
++	{ 0x00, 0x00, 0x7c, 0xc6, 0xc6, 0xc6, 0x7c, 0xc6, 0xc6, 0xc6, 0xc6, 0x7c, 0x00, 0x00, 0x00, 0x00 }, /* 0x38 8 */
++	{ 0x00, 0x00, 0x7c, 0xc6, 0xc6, 0xc6, 0x7e, 0x06, 0x06, 0x06, 0x0c, 0x78, 0x00, 0x00, 0x00, 0x00 }, /* 0x39 9 */
++	{ 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x00, 0x00, 0x00, 0x18, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00 }, /* 0x3a : */
++	{ 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x00, 0x00, 0x00, 0x18, 0x18, 0x30, 0x00, 0x00, 0x00, 0x00 }, /* 0x3b ; */
++	{ 0x00, 0x00, 0x00, 0x06, 0x0c, 0x18, 0x30, 0x60, 0x30, 0x18, 0x0c, 0x06, 0x00, 0x00, 0x00, 0x00 }, /* 0x3c < */
++	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x7e, 0x00, 0x00, 0x7e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, /* 0x3d = */
++	{ 0x00, 0x00, 0x00, 0x60, 0x30, 0x18, 0x0c, 0x06, 0x0c, 0x18, 0x30, 0x60, 0x00, 0x00, 0x00, 0x00 }, /* 0x3e > */
++	{ 0x00, 0x00, 0x7c, 0xc6, 0xc6, 0x0c, 0x18, 0x18, 0x18, 0x00, 0x18, 0x18, 0x00, 0x00, 0x00, 0x00 }, /* 0x3f ? */
++	{ 0x00, 0x00, 0x00, 0x7c, 0xc6, 0xc6, 0xde, 0xde, 0xde, 0xdc, 0xc0, 0x7c, 0x00, 0x00, 0x00, 0x00 }, /* 0x40 @ */
++	{ 0x00, 0x00, 0x10, 0x38, 0x6c, 0xc6, 0xc6, 0xfe, 0xc6, 0xc6, 0xc6, 0xc6, 0x00, 0x00, 0x00, 0x00 }, /* 0x41 A */
++	{ 0x00, 0x00, 0xfc, 0x66, 0x66, 0x66, 0x7c, 0x66, 0x66, 0x66, 0x66, 0xfc, 0x00, 0x00, 0x00, 0x00 }, /* 0x42 B */
++	{ 0x00, 0x00, 0x3c, 0x66, 0xc2, 0xc0, 0xc0, 0xc0, 0xc0, 0xc2, 0x66, 0x3c, 0x00, 0x00, 0x00, 0x00 }, /* 0x43 C */
++	{ 0x00, 0x00, 0xf8, 0x6c, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x6c, 0xf8, 0x00, 0x00, 0x00, 0x00 }, /* 0x44 D */
++	{ 0x00, 0x00, 0xfe, 0x66, 0x62, 0x68, 0x78, 0x68, 0x60, 0x62, 0x66, 0xfe, 0x00, 0x00, 0x00, 0x00 }, /* 0x45 E */
++	{ 0x00, 0x00, 0xfe, 0x66, 0x62, 0x68, 0x78, 0x68, 0x60, 0x60, 0x60, 0xf0, 0x00, 0x00, 0x00, 0x00 }, /* 0x46 F */
++	{ 0x00, 0x00, 0x3c, 0x66, 0xc2, 0xc0, 0xc0, 0xde, 0xc6, 0xc6, 0x66, 0x3a, 0x00, 0x00, 0x00, 0x00 }, /* 0x47 G */
++	{ 0x00, 0x00, 0xc6, 0xc6, 0xc6, 0xc6, 0xfe, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0x00, 0x00, 0x00, 0x00 }, /* 0x48 H */
++	{ 0x00, 0x00, 0x3c, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3c, 0x00, 0x00, 0x00, 0x00 }, /* 0x49 I */
++	{ 0x00, 0x00, 0x1e, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0xcc, 0xcc, 0xcc, 0x78, 0x00, 0x00, 0x00, 0x00 }, /* 0x4a J */
++	{ 0x00, 0x00, 0xe6, 0x66, 0x66, 0x6c, 0x78, 0x78, 0x6c, 0x66, 0x66, 0xe6, 0x00, 0x00, 0x00, 0x00 }, /* 0x4b K */
++	{ 0x00, 0x00, 0xf0, 0x60, 0x60, 0x60, 0x60, 0x60, 0x60, 0x62, 0x66, 0xfe, 0x00, 0x00, 0x00, 0x00 }, /* 0x4c L */
++	{ 0x00, 0x00, 0xc6, 0xee, 0xfe, 0xfe, 0xd6, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0x00, 0x00, 0x00, 0x00 }, /* 0x4d M */
++	{ 0x00, 0x00, 0xc6, 0xe6, 0xf6, 0xfe, 0xde, 0xce, 0xc6, 0xc6, 0xc6, 0xc6, 0x00, 0x00, 0x00, 0x00 }, /* 0x4e N */
++	{ 0x00, 0x00, 0x7c, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0x7c, 0x00, 0x00, 0x00, 0x00 }, /* 0x4f O */
++	{ 0x00, 0x00, 0xfc, 0x66, 0x66, 0x66, 0x7c, 0x60, 0x60, 0x60, 0x60, 0xf0, 0x00, 0x00, 0x00, 0x00 }, /* 0x50 P */
++	{ 0x00, 0x00, 0x7c, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0xd6, 0xde, 0x7c, 0x0c, 0x0e, 0x00, 0x00 }, /* 0x51 Q */
++	{ 0x00, 0x00, 0xfc, 0x66, 0x66, 0x66, 0x7c, 0x6c, 0x66, 0x66, 0x66, 0xe6, 0x00, 0x00, 0x00, 0x00 }, /* 0x52 R */
++	{ 0x00, 0x00, 0x7c, 0xc6, 0xc6, 0x60, 0x38, 0x0c, 0x06, 0xc6, 0xc6, 0x7c, 0x00, 0x00, 0x00, 0x00 }, /* 0x53 S */
++	{ 0x00, 0x00, 0x7e, 0x7e, 0x5a, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3c, 0x00, 0x00, 0x00, 0x00 }, /* 0x54 T */
++	{ 0x00, 0x00, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0x7c, 0x00, 0x00, 0x00, 0x00 }, /* 0x55 U */
++	{ 0x00, 0x00, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0x6c, 0x38, 0x10, 0x00, 0x00, 0x00, 0x00 }, /* 0x56 V */
++	{ 0x00, 0x00, 0xc6, 0xc6, 0xc6, 0xc6, 0xd6, 0xd6, 0xd6, 0xfe, 0xee, 0x6c, 0x00, 0x00, 0x00, 0x00 }, /* 0x57 W */
++	{ 0x00, 0x00, 0xc6, 0xc6, 0x6c, 0x7c, 0x38, 0x38, 0x7c, 0x6c, 0xc6, 0xc6, 0x00, 0x00, 0x00, 0x00 }, /* 0x58 X */
++	{ 0x00, 0x00, 0x66, 0x66, 0x66, 0x66, 0x3c, 0x18, 0x18, 0x18, 0x18, 0x3c, 0x00, 0x00, 0x00, 0x00 }, /* 0x59 Y */
++	{ 0x00, 0x00, 0xfe, 0xc6, 0x86, 0x0c, 0x18, 0x30, 0x60, 0xc2, 0xc6, 0xfe, 0x00, 0x00, 0x00, 0x00 }, /* 0x5a Z */
++	{ 0x00, 0x00, 0x3c, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x3c, 0x00, 0x00, 0x00, 0x00 }, /* 0x5b [ */
++	{ 0x00, 0x00, 0x00, 0x80, 0xc0, 0xe0, 0x70, 0x38, 0x1c, 0x0e, 0x06, 0x02, 0x00, 0x00, 0x00, 0x00 }, /* 0x5c 0x5c */
++	{ 0x00, 0x00, 0x3c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x3c, 0x00, 0x00, 0x00, 0x00 }, /* 0x5d ] */
++	{ 0x10, 0x38, 0x6c, 0xc6, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, /* 0x5e ^ */
++	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x00, 0x00 }, /* 0x5f _ */
++	{ 0x00, 0x30, 0x18, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, /* 0x60 ` */
++	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x78, 0x0c, 0x7c, 0xcc, 0xcc, 0xcc, 0x76, 0x00, 0x00, 0x00, 0x00 }, /* 0x61 a */
++	{ 0x00, 0x00, 0xe0, 0x60, 0x60, 0x78, 0x6c, 0x66, 0x66, 0x66, 0x66, 0x7c, 0x00, 0x00, 0x00, 0x00 }, /* 0x62 b */
++	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x7c, 0xc6, 0xc0, 0xc0, 0xc0, 0xc6, 0x7c, 0x00, 0x00, 0x00, 0x00 }, /* 0x63 c */
++	{ 0x00, 0x00, 0x1c, 0x0c, 0x0c, 0x3c, 0x6c, 0xcc, 0xcc, 0xcc, 0xcc, 0x76, 0x00, 0x00, 0x00, 0x00 }, /* 0x64 d */
++	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x7c, 0xc6, 0xfe, 0xc0, 0xc0, 0xc6, 0x7c, 0x00, 0x00, 0x00, 0x00 }, /* 0x65 e */
++	{ 0x00, 0x00, 0x1c, 0x36, 0x32, 0x30, 0x78, 0x30, 0x30, 0x30, 0x30, 0x78, 0x00, 0x00, 0x00, 0x00 }, /* 0x66 f */
++	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x76, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0x7c, 0x0c, 0xcc, 0x78, 0x00 }, /* 0x67 g */
++	{ 0x00, 0x00, 0xe0, 0x60, 0x60, 0x6c, 0x76, 0x66, 0x66, 0x66, 0x66, 0xe6, 0x00, 0x00, 0x00, 0x00 }, /* 0x68 h */
++	{ 0x00, 0x00, 0x18, 0x18, 0x00, 0x38, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3c, 0x00, 0x00, 0x00, 0x00 }, /* 0x69 i */
++	{ 0x00, 0x00, 0x06, 0x06, 0x00, 0x0e, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x66, 0x66, 0x3c, 0x00 }, /* 0x6a j */
++	{ 0x00, 0x00, 0xe0, 0x60, 0x60, 0x66, 0x6c, 0x78, 0x78, 0x6c, 0x66, 0xe6, 0x00, 0x00, 0x00, 0x00 }, /* 0x6b k */
++	{ 0x00, 0x00, 0x38, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3c, 0x00, 0x00, 0x00, 0x00 }, /* 0x6c l */
++	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0xec, 0xfe, 0xd6, 0xd6, 0xd6, 0xd6, 0xc6, 0x00, 0x00, 0x00, 0x00 }, /* 0x6d m */
++	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0xdc, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x00, 0x00, 0x00, 0x00 }, /* 0x6e n */
++	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x7c, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0x7c, 0x00, 0x00, 0x00, 0x00 }, /* 0x6f o */
++	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0xdc, 0x66, 0x66, 0x66, 0x66, 0x66, 0x7c, 0x60, 0x60, 0xf0, 0x00 }, /* 0x70 p */
++	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x76, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0x7c, 0x0c, 0x0c, 0x1e, 0x00 }, /* 0x71 q */
++	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0xdc, 0x76, 0x66, 0x60, 0x60, 0x60, 0xf0, 0x00, 0x00, 0x00, 0x00 }, /* 0x72 r */
++	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x7c, 0xc6, 0x60, 0x38, 0x0c, 0xc6, 0x7c, 0x00, 0x00, 0x00, 0x00 }, /* 0x73 s */
++	{ 0x00, 0x00, 0x10, 0x30, 0x30, 0xfc, 0x30, 0x30, 0x30, 0x30, 0x36, 0x1c, 0x00, 0x00, 0x00, 0x00 }, /* 0x74 t */
++	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0x76, 0x00, 0x00, 0x00, 0x00 }, /* 0x75 u */
++	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0x6c, 0x38, 0x00, 0x00, 0x00, 0x00 }, /* 0x76 v */
++	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0xc6, 0xc6, 0xd6, 0xd6, 0xd6, 0xfe, 0x6c, 0x00, 0x00, 0x00, 0x00 }, /* 0x77 w */
++	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0xc6, 0x6c, 0x38, 0x38, 0x38, 0x6c, 0xc6, 0x00, 0x00, 0x00, 0x00 }, /* 0x78 x */
++	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0xc6, 0x7e, 0x06, 0x0c, 0xf8, 0x00 }, /* 0x79 y */
++	{ 0x00, 0x00, 0x00, 0x00, 0x00, 0xfe, 0xcc, 0x18, 0x30, 0x60, 0xc6, 0xfe, 0x00, 0x00, 0x00, 0x00 }, /* 0x7a z */
++	{ 0x00, 0x00, 0x0e, 0x18, 0x18, 0x18, 0x70, 0x18, 0x18, 0x18, 0x18, 0x0e, 0x00, 0x00, 0x00, 0x00 }, /* 0x7b { */
++	{ 0x00, 0x00, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x00, 0x00, 0x00, 0x00 }, /* 0x7c | */
++	{ 0x00, 0x00, 0x70, 0x18, 0x18, 0x18, 0x0e, 0x18, 0x18, 0x18, 0x18, 0x70, 0x00, 0x00, 0x00, 0x00 }, /* 0x7d } */
++	{ 0x00, 0x76, 0xdc, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, /* 0x7e ~ */
++	{ 0x00, 0x00, 0x00, 0x00, 0x10, 0x38, 0x6c, 0xc6, 0xc6, 0xc6, 0xfe, 0x00, 0x00, 0x00, 0x00, 0x00 }, /* 0x7f 0x7f */
++};
++
++static u32 fb_rgb(const struct lb_framebuffer *fb, u8 r, u8 g, u8 b)
++{
++	return ((u32)r << fb->red_mask_pos) |
++	       ((u32)g << fb->green_mask_pos) |
++	       ((u32)b << fb->blue_mask_pos);
++}
++
++static void fb_fill_rect(const struct lb_framebuffer *fb, u32 x, u32 y,
++			 u32 w, u32 h, u32 px)
++{
++	uintptr_t base = (uintptr_t)fb->physical_address;
++
++	if (x >= fb->x_resolution || y >= fb->y_resolution)
++		return;
++	if (x + w > fb->x_resolution)
++		w = fb->x_resolution - x;
++	if (y + h > fb->y_resolution)
++		h = fb->y_resolution - y;
++
++	for (u32 row = 0; row < h; row++) {
++		volatile u32 *dst = (volatile u32 *)(base + (size_t)(y + row) * fb->bytes_per_line);
++		for (u32 col = 0; col < w; col++)
++			dst[x + col] = px;
++	}
++}
++
++static void fb_draw_char(const struct lb_framebuffer *fb, u32 x, u32 y,
++			 char c, u32 fg, u32 bg)
++{
++	uintptr_t base = (uintptr_t)fb->physical_address;
++	unsigned int idx = (unsigned char)c;
++
++	if (idx < 0x20 || idx > 0x7f)
++		idx = '?';
++	idx -= 0x20;
++
++	if (x + FONT_W > fb->x_resolution || y + FONT_H > fb->y_resolution)
++		return;
++
++	for (u32 row = 0; row < FONT_H; row++) {
++		uint8_t bits = font_8x16[idx][row];
++		volatile u32 *dst = (volatile u32 *)(base + (size_t)(y + row) * fb->bytes_per_line);
++		for (u32 col = 0; col < FONT_W; col++)
++			dst[x + col] = (bits & (0x80U >> col)) ? fg : bg;
++	}
++}
++
++static void fb_draw_str(const struct lb_framebuffer *fb, u32 x, u32 y,
++			const char *s, u32 fg, u32 bg)
++{
++	for (; *s && x + FONT_W <= fb->x_resolution; s++, x += FONT_W)
++		fb_draw_char(fb, x, y, *s, fg, bg);
++}
++
++static u32 classify_line_color(const struct lb_framebuffer *fb, const char *line)
++{
++	if (strstr(line, "[ERROR]") || strstr(line, "[CRIT") ||
++	    strstr(line, "[ALERT]") || strstr(line, "[EMERG]"))
++		return fb_rgb(fb, 0xff, 0x5c, 0x5c);
++	if (strstr(line, "[WARN"))
++		return fb_rgb(fb, 0xff, 0xd1, 0x5c);
++	if (strstr(line, "POST: 0x"))
++		return fb_rgb(fb, 0x45, 0xe6, 0xff);
++	if (strstr(line, "[NOTE") || strstr(line, "HWINFO:") || strstr(line, "GMA:") ||
++	    strstr(line, "Azalia:") || strstr(line, "HWM:") || strstr(line, "PEG:"))
++		return fb_rgb(fb, 0x9c, 0xf2, 0xb8);
++	return fb_rgb(fb, 0xc8, 0xd4, 0xe2);
++}
++
++static const char *fan_profile_name(unsigned int id)
++{
++	static const char *const names[] = { "Balanced", "Quiet", "Performance", "Full Speed" };
++	return names[id < ARRAY_SIZE(names) ? id : 0];
++}
++
++static const char *peg_mode_name(unsigned int id)
++{
++	static const char *const names[] = { "Auto", "1x16", "2x8", "1x8+2x4" };
++	return names[id < ARRAY_SIZE(names) ? id : 0];
++}
++
++static void fb_debug_render(void *arg)
++{
++	static const u8 pause_secs[] = { 0, 3, 5, 10 };
++
++	if (acpi_is_wakeup_s3())
++		return;
++
++	p8c_log_hw_info();
++
++	const struct p8c_hw_info *hw = p8c_collect_hw_info(true);
++	unsigned int pause_id = get_uint_option("fb_debug_pause", 1);
++	if (pause_id >= ARRAY_SIZE(pause_secs))
++		pause_id = 1;
++	u8 pause_s = pause_secs[pause_id];
++	if (hw->ocmr_active && pause_s < 5)
++		pause_s = 5;
++	if (pause_s == 0)
++		return;
++
++	const struct lb_framebuffer *fb = get_lb_framebuffer();
++	if (!fb || !fb->physical_address ||
++	    (uintptr_t)fb->physical_address != fb->physical_address ||
++	    fb->bits_per_pixel != 32 ||
++	    (uint64_t)fb->x_resolution * 4 > fb->bytes_per_line)
++		return;
++
++	const u32 bg = fb_rgb(fb, 0x0b, 0x12, 0x1c);
++	const u32 hdr_bg = fb_rgb(fb, 0x13, 0x24, 0x38);
++	const u32 box_bg = fb_rgb(fb, 0x10, 0x1b, 0x2a);
++	const u32 hdr_fg = fb_rgb(fb, 0x67, 0xd8, 0xff);
++	const u32 sub_fg = fb_rgb(fb, 0xe6, 0xef, 0xf8);
++	const u32 ok_fg = fb_rgb(fb, 0x7c, 0xf2, 0x9c);
++	const u32 dim_fg = fb_rgb(fb, 0x7a, 0x8b, 0x9e);
++	const u32 io_fg = fb_rgb(fb, 0xb8, 0xd8, 0xf8);
++	const u32 warn_fg = fb_rgb(fb, 0xff, 0xd1, 0x66);
++	const u32 warn_bg = fb_rgb(fb, 0x45, 0x1a, 0x03);
++	const u32 foot_fg = fb_rgb(fb, 0xa8, 0xc7, 0xfa);
++
++	u32 max_cols = (fb->x_resolution > 2 * PAD_X) ? (fb->x_resolution - 2 * PAD_X) / FONT_W : 40;
++	u32 total_rows = (fb->y_resolution > 2 * PAD_Y) ? (fb->y_resolution - 2 * PAD_Y) / FONT_H : 12;
++	if (max_cols >= MAX_COLS)
++		max_cols = MAX_COLS - 1;
++	const u32 summary_rows = (total_rows >= 24) ? (hw->ocmr_active ? 14 : 13) : 0;
++	u32 overhead = 4 + summary_rows;
++	u32 log_rows = (total_rows > overhead) ? (total_rows - overhead) : 1;
++	if (log_rows > MAX_LINES)
++		log_rows = MAX_LINES;
++
++	/* Parse CBMEM console tail into wrapped lines */
++	u32 count = 0;
++	u32 cur_len = 0;
++	char cur[MAX_COLS];
++	char last_post[12] = "n/a";
++	bool in_esc = false;
++
++	const struct cbmem_cons_buf *cons = cbmem_find(CBMEM_ID_CONSOLE);
++	if (cons && cons->size && cons->size <= (16U << 20)) {
++		u32 pos = cons->cursor & ((1U << 28) - 1);
++		bool overflow = !!(cons->cursor & (1U << 31));
++		if (pos > cons->size)
++			pos = cons->size;
++
++		u32 starts[2] = { overflow ? pos : 0, 0 };
++		u32 ends[2]   = { overflow ? cons->size : pos, overflow ? pos : 0 };
++
++		for (int seg = 0; seg < 2; seg++) {
++			for (u32 i = starts[seg]; i < ends[seg]; i++) {
++				unsigned char ch = cons->body[i];
++				if (ch == 0x1b) {
++					in_esc = true;
++					continue;
++				}
++				if (in_esc) {
++					if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z'))
++						in_esc = false;
++					continue;
++				}
++				if (ch == '\r' || ch == 0)
++					continue;
++				if (ch == '\n' || cur_len >= max_cols) {
++					cur[cur_len] = '\0';
++					const char *p = strstr(cur, "POST: 0x");
++					if (p && p[8] && p[9]) {
++						snprintf(last_post, sizeof(last_post), "0x%c%c", p[8], p[9]);
++					}
++					struct fb_log_line *slot = &log_lines[count % log_rows];
++					memcpy(slot->text, cur, cur_len + 1);
++					slot->color = classify_line_color(fb, cur);
++					count++;
++					cur_len = 0;
++					if (ch == '\n')
++						continue;
++				}
++				if (ch == '\t')
++					ch = ' ';
++				if (ch >= 0x20 && ch <= 0x7e && cur_len < max_cols)
++					cur[cur_len++] = (char)ch;
++			}
++		}
++		if (cur_len > 0) {
++			cur[cur_len] = '\0';
++			const char *p = strstr(cur, "POST: 0x");
++			if (p && p[8] && p[9])
++				snprintf(last_post, sizeof(last_post), "0x%c%c", p[8], p[9]);
++			struct fb_log_line *slot = &log_lines[count % log_rows];
++			memcpy(slot->text, cur, cur_len + 1);
++			slot->color = classify_line_color(fb, cur);
++			count++;
++		}
++	}
++
++	/* Paint entire framebuffer cleanly */
++	fb_fill_rect(fb, 0, 0, fb->x_resolution, fb->y_resolution, bg);
++	fb_fill_rect(fb, 0, 0, fb->x_resolution, PAD_Y + 2 * FONT_H + 6, hdr_bg);
++
++	char hdr1[MAX_COLS];
++	char hdr2[MAX_COLS];
++	unsigned int fan_id = get_uint_option("fan_profile", 0);
++	unsigned int peg_id = get_uint_option("peg_bifurcation", 0);
++
++
++	snprintf(hdr1, sizeof(hdr1),
++		 "ASUS P8C WS | Coreboot + libgfxinit Debug/POST Console (%ux%u @ 0x%08x%s)",
++		 fb->x_resolution, fb->y_resolution, (u32)fb->physical_address,
++		 fb->flags.has_dual_pipe ? ", Dual-Pipe" : "");
++	snprintf(hdr2, sizeof(hdr2),
++		 "Last POST: %s | SmartFan IV: %s | PEG Mode: %s | Log lines: %u",
++		 last_post, fan_profile_name(fan_id), peg_mode_name(peg_id), count);
++
++	fb_draw_str(fb, PAD_X, PAD_Y, hdr1, hdr_fg, hdr_bg);
++	fb_draw_str(fb, PAD_X, PAD_Y + FONT_H, hdr2, sub_fg, hdr_bg);
++
++	u32 y = PAD_Y + 2 * FONT_H + 10;
++	if (summary_rows > 0) {
++		u32 box_h = summary_rows * FONT_H + 6;
++		fb_fill_rect(fb, 0, y - 4, fb->x_resolution, box_h, box_bg);
++		fb_draw_str(fb, PAD_X, y, hw->cpu_line, hdr_fg, box_bg); y += FONT_H;
++		fb_draw_str(fb, PAD_X, y, hw->mem_summary_line, ok_fg, box_bg); y += FONT_H;
++		for (int i = 0; i < 4; i++) {
++			fb_draw_str(fb, PAD_X + 2 * FONT_W, y, hw->dimm_line[i],
++				    hw->dimm_populated[i] ? ok_fg : dim_fg, box_bg);
++			y += FONT_H;
++		}
++		fb_draw_str(fb, PAD_X, y, hw->pcie_gfx_line, io_fg, box_bg); y += FONT_H;
++		fb_draw_str(fb, PAD_X, y, hw->net_fw_line, io_fg, box_bg); y += FONT_H;
++		fb_draw_str(fb, PAD_X, y, hw->addin_pci_line, io_fg, box_bg); y += FONT_H;
++		fb_draw_str(fb, PAD_X, y, hw->sata_usb_line, io_fg, box_bg); y += FONT_H;
++		fb_draw_str(fb, PAD_X, y, hw->ports_me_line, io_fg, box_bg); y += FONT_H;
++		fb_draw_str(fb, PAD_X, y, hw->power_ocmr_line, hw->ocmr_active ? warn_fg : io_fg, box_bg); y += FONT_H;
++		fb_draw_str(fb, PAD_X, y, hw->hwm_line, ok_fg, box_bg); y += FONT_H;
++		if (hw->ocmr_active) {
++			fb_fill_rect(fb, 0, y, fb->x_resolution, FONT_H + 2, warn_bg);
++			fb_draw_str(fb, PAD_X, y + 1,
++				    "MEMOK!/OCMR SAFE MODE ACTIVE: DDR3-1333 2T, MRC Bypassed - Press ESC for Setup or reboot",
++				    warn_fg, warn_bg);
++			y += FONT_H + 2;
++		}
++		y += 8;
++	}
++
++	u32 start_idx = (count > log_rows) ? (count - log_rows) : 0;
++	for (u32 n = start_idx; n < count && y + FONT_H < fb->y_resolution - (PAD_Y + FONT_H + 6); n++, y += FONT_H) {
++		const struct fb_log_line *slot = &log_lines[n % log_rows];
++		fb_draw_str(fb, PAD_X, y, slot->text, slot->color, bg);
++	}
++
++	char footer[MAX_COLS];
++	snprintf(footer, sizeof(footer),
++		 "Launching EDK2 UEFI in %us | ESC: UEFI Setup & System/RAM Summary | DEL: Boot Menu",
++		 pause_s);
++	fb_fill_rect(fb, 0, fb->y_resolution - (PAD_Y + FONT_H + 4),
++		     fb->x_resolution, PAD_Y + FONT_H + 4, hdr_bg);
++	fb_draw_str(fb, PAD_X, fb->y_resolution - (PAD_Y + FONT_H), footer, foot_fg, hdr_bg);
++
++	if (pause_s > 0)
++		mdelay((unsigned int)pause_s * 1000U);
++
++	/* Clear the coreboot console before jumping so EDK2 text/logo starts on a clean black screen */
++	fb_fill_rect(fb, 0, 0, fb->x_resolution, fb->y_resolution, 0);
++
++	printk(BIOS_INFO, "FB_CONSOLE: rendered %ux%u debug log (%u lines, last_post=%s, pause=%us, cleared for payload)\n",
++	       fb->x_resolution, fb->y_resolution, count, last_post, pause_s);
++}
++
++BOOT_STATE_INIT_ENTRY(BS_PAYLOAD_LOAD, BS_ON_ENTRY, fb_debug_render, NULL);
+diff --git a/src/mainboard/asus/p8x7x-series/variants/p8c_ws/hw_info.c b/src/mainboard/asus/p8x7x-series/variants/p8c_ws/hw_info.c
+new file mode 100644
+index 00000000..1141a673
+--- /dev/null
++++ b/src/mainboard/asus/p8x7x-series/variants/p8c_ws/hw_info.c
+@@ -0,0 +1,549 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <arch/io.h>
++#include <boot/coreboot_tables.h>
++#include <cbmem.h>
++#include <commonlib/bsd/cbmem_id.h>
++#include <commonlib/helpers.h>
++#include <commonlib/memory_info.h>
++#include <console/console.h>
++#include <cpu/cpu.h>
++#include <cpu/intel/model_206ax/model_206ax.h>
++#include <cpu/x86/msr.h>
++#include <cpu/x86/name.h>
++#include <device/device.h>
++#include <device/mmio.h>
++#include <device/pci.h>
++#include <device/pci_def.h>
++#include <device/pci_ops.h>
++#include <option.h>
++#include <stdio.h>
++#include <stdint.h>
++#include <string.h>
++#include <superio/nuvoton/common/hwm.h>
++#include <types.h>
++#include <version.h>
++
++#include "hw_info.h"
++#include "ocmr.h"
++
++#define HWM_IOBASE		0x290
++#define PCI_CAP_ID_EXP_LOCAL	0x10
++
++static struct p8c_hw_info g_hw_info;
++static bool g_hw_logged;
++
++static void trim_ws(char *s)
++{
++	char *p = s;
++	while (*p == ' ')
++		p++;
++	if (p != s)
++		memmove(s, p, strlen(p) + 1);
++
++	size_t n = strlen(s);
++	while (n > 0 && s[n - 1] == ' ')
++		s[--n] = '\0';
++
++	char *dst = s;
++	bool prev_sp = false;
++	for (char *src = s; *src; src++) {
++		if (*src == ' ') {
++			if (!prev_sp)
++				*dst++ = ' ';
++			prev_sp = true;
++		} else {
++			*dst++ = *src;
++			prev_sp = false;
++		}
++	}
++	*dst = '\0';
++}
++
++static u8 find_pci_cap(struct device *dev, u8 cap_id)
++{
++	if (!(pci_read_config16(dev, PCI_STATUS) & PCI_STATUS_CAP_LIST))
++		return 0;
++
++	u8 pos = pci_read_config8(dev, PCI_CAPABILITY_LIST) & ~3U;
++	for (int i = 0; pos >= 0x40 && i < 48; i++) {
++		u8 id = pci_read_config8(dev, pos);
++		if (id == cap_id)
++			return pos;
++		u8 next = pci_read_config8(dev, pos + 1) & ~3U;
++		if (next == pos || !next)
++			break;
++		pos = next;
++	}
++	return 0;
++}
++
++static void get_pcie_link_str(struct device *dev, char *buf, size_t sz)
++{
++	u8 cap = find_pci_cap(dev, PCI_CAP_ID_EXP_LOCAL);
++	if (!cap) {
++		snprintf(buf, sz, "PCI");
++		return;
++	}
++	u16 lnksta = pci_read_config16(dev, cap + 0x12);
++	unsigned int spd = lnksta & 0x0f;
++	unsigned int wid = (lnksta >> 4) & 0x3f;
++	if (!wid || !spd)
++		snprintf(buf, sz, "PCIe down");
++	else
++		snprintf(buf, sz, "PCIe Gen%u x%u", spd, wid);
++}
++
++static u16 read_nct_fan_rpm(u8 bank6_hi_reg)
++{
++	nuvoton_hwm_select_bank(HWM_IOBASE, 6);
++	u8 hi = pnp_read_hwm5_index(HWM_IOBASE, bank6_hi_reg);
++	u8 lo = pnp_read_hwm5_index(HWM_IOBASE, bank6_hi_reg + 1);
++	u16 rpm = ((u16)hi << 8) | lo;
++	if (rpm == 0xffff || rpm < 250)
++		return 0;
++	return rpm;
++}
++
++static void collect_hwm_snapshot(struct p8c_hw_info *info)
++{
++	nuvoton_hwm_select_bank(HWM_IOBASE, 0);
++	u8 vcore_raw = pnp_read_hwm5_index(HWM_IOBASE, 0x20);
++	u8 v12_raw   = pnp_read_hwm5_index(HWM_IOBASE, 0x21);
++	u8 avcc_raw  = pnp_read_hwm5_index(HWM_IOBASE, 0x22);
++	u8 v33_raw   = pnp_read_hwm5_index(HWM_IOBASE, 0x23);
++	u8 v50_raw   = pnp_read_hwm5_index(HWM_IOBASE, 0x24);
++	s8 mb_temp   = (s8)pnp_read_hwm5_index(HWM_IOBASE, 0x27);
++
++	nuvoton_hwm_select_bank(HWM_IOBASE, 5);
++	u8 vsb3_raw  = pnp_read_hwm5_index(HWM_IOBASE, 0x50);
++	u8 vbat_raw  = pnp_read_hwm5_index(HWM_IOBASE, 0x51);
++
++	nuvoton_hwm_select_bank(HWM_IOBASE, 7);
++	s8 peci_temp = (s8)pnp_read_hwm5_index(HWM_IOBASE, 0x20);
++
++	u16 fan1 = read_nct_fan_rpm(0x56);
++	u16 fan2 = read_nct_fan_rpm(0x58);
++	u16 fan3 = read_nct_fan_rpm(0x5a);
++
++	nuvoton_hwm_select_bank(HWM_IOBASE, 0);
++
++	u8 tjmax = (rdmsr(MSR_TEMPERATURE_TARGET).lo >> 16) & 0xff;
++	if (!tjmax)
++		tjmax = 105;
++	if (peci_temp <= 0 || peci_temp > 120) {
++		u32 tstat = rdmsr(0x19c).lo;
++		if (tstat & (1U << 31))
++			peci_temp = (s8)(tjmax - ((tstat >> 16) & 0x7f));
++	}
++
++	u32 mv_core = (u32)vcore_raw * 8;
++	u32 mv_12   = (u32)v12_raw * 8 * 12;
++	u32 mv_33   = (u32)v33_raw * 16;
++	u32 mv_50   = (u32)v50_raw * 8 * 5;
++	u32 mv_avcc = (u32)avcc_raw * 16;
++	u32 mv_vsb  = (u32)vsb3_raw * 16;
++	u32 mv_bat  = (u32)vbat_raw * 16;
++
++	static const char *const prof_names[] = { "Balanced", "Quiet", "Performance", "Full Speed" };
++	unsigned int prof = get_uint_option("fan_profile", 0);
++	if (prof >= ARRAY_SIZE(prof_names))
++		prof = 0;
++
++	snprintf(info->hwm_line, sizeof(info->hwm_line),
++		 "CPU %dC  MB %dC | CPU_FAN %u RPM | Vcore %u.%02uV  +3.3V %u.%02uV  +5V %u.%02uV",
++		 (int)peci_temp, (int)mb_temp, fan2,
++		 mv_core / 1000, (mv_core % 1000) / 10,
++		 mv_33 / 1000, (mv_33 % 1000) / 10,
++		 mv_50 / 1000, (mv_50 % 1000) / 10);
++
++	snprintf(info->hwm_help, sizeof(info->hwm_help),
++		 "NCT6776F SmartFan IV (%s): CPU_FAN=%u CHA_FAN1=%u CHA_FAN2=%u RPM | "
++		 "+12V=%u.%02uV (raw 0x%02x) AVCC=%u.%02uV 3VSB=%u.%02uV Vbat=%u.%02uV",
++		 prof_names[prof], fan2, fan1, fan3,
++		 mv_12 / 1000, (mv_12 % 1000) / 10, v12_raw,
++		 mv_avcc / 1000, (mv_avcc % 1000) / 10,
++		 mv_vsb / 1000, (mv_vsb % 1000) / 10,
++		 mv_bat / 1000, (mv_bat % 1000) / 10);
++}
++
++static const char *dimm_slot_name(int idx)
++{
++	static const char *const names[4] = {
++		"DIMM_A1 (Ch0 Slot0)",
++		"DIMM_A2 (Ch0 Slot1)",
++		"DIMM_B1 (Ch1 Slot0)",
++		"DIMM_B2 (Ch1 Slot1)",
++	};
++	return names[idx & 3];
++}
++
++static void collect_memory_info(struct p8c_hw_info *info)
++{
++	for (int i = 0; i < 4; i++) {
++		info->dimm_populated[i] = false;
++		snprintf(info->dimm_line[i], sizeof(info->dimm_line[i]),
++			 "%s: Not Populated", dimm_slot_name(i));
++		snprintf(info->dimm_help[i], sizeof(info->dimm_help[i]),
++			 "No DDR3 DIMM detected at SMBus SPD address 0x%02x.", 0x50 + i);
++	}
++
++	const struct memory_info *mem = cbmem_find(CBMEM_ID_MEMINFO);
++	if (!mem) {
++		snprintf(info->mem_summary_line, sizeof(info->mem_summary_line),
++			 "Memory: CBMEM_ID_MEMINFO unavailable");
++		snprintf(info->mem_summary_help, sizeof(info->mem_summary_help),
++			 "Memory inventory table was not found in CBMEM.");
++		return;
++	}
++
++	u64 total_mib = 0;
++	u16 active_mts = 0;
++	bool ch_active[2] = { false, false };
++	bool host_ecc = (mem->ecc_type == 5);
++	bool all_dimms_ecc = true;
++	int populated_cnt = 0;
++
++	u8 cnt = mem->dimm_cnt;
++	if (cnt > DIMM_INFO_TOTAL)
++		cnt = DIMM_INFO_TOTAL;
++
++	for (u8 i = 0; i < cnt; i++) {
++		const struct dimm_info *d = &mem->dimm[i];
++		if (!d->dimm_size)
++			continue;
++
++		total_mib += d->dimm_size;
++		if (d->configured_speed_mts > active_mts)
++			active_mts = d->configured_speed_mts;
++		else if (!active_mts && d->ddr_frequency)
++			active_mts = d->ddr_frequency;
++
++		int slot_idx = ((int)d->channel_num & 1) * 2 + ((int)d->dimm_num & 1);
++		if (d->channel_num < 2)
++			ch_active[d->channel_num] = true;
++
++		if (slot_idx >= 0 && slot_idx < 4) {
++			char part[DIMM_INFO_PART_NUMBER_SIZE];
++			memcpy(part, d->module_part_number, DIMM_INFO_PART_NUMBER_SIZE - 1);
++			part[DIMM_INFO_PART_NUMBER_SIZE - 1] = '\0';
++			trim_ws(part);
++			if (!part[0])
++				snprintf(part, sizeof(part), "Unknown");
++
++			u16 mod_mts = d->configured_speed_mts ? d->configured_speed_mts : d->ddr_frequency;
++			u16 max_mts = d->max_speed_mts ? d->max_speed_mts : mod_mts;
++			bool dimm_ecc = !!((d->bus_width >> 3) & 0x3);
++			if (!dimm_ecc)
++				all_dimms_ecc = false;
++
++			info->dimm_populated[slot_idx] = true;
++			populated_cnt++;
++
++			snprintf(info->dimm_line[slot_idx],
++				 sizeof(info->dimm_line[slot_idx]),
++				 "%s: %u MiB DDR3-%u %uR (%s)",
++				 dimm_slot_name(slot_idx), d->dimm_size, mod_mts,
++				 d->rank_per_dimm ? d->rank_per_dimm : 1, part);
++
++			snprintf(info->dimm_help[slot_idx],
++				 sizeof(info->dimm_help[slot_idx]),
++				 "SPD 0x%02x | Size: %u MiB | Active: %u MT/s | Max JEDEC/XMP: %u MT/s | "
++				 "%u Rank(s) | Voltage: %u mV | %s | Part: %s",
++				 0x50 + slot_idx, d->dimm_size, mod_mts, max_mts,
++				 d->rank_per_dimm ? d->rank_per_dimm : 1,
++				 d->vdd_voltage ? d->vdd_voltage : 1500,
++				 dimm_ecc ? "72-bit ECC" : "64-bit Non-ECC",
++				 part);
++		}
++	}
++
++	const char *ch_mode = (ch_active[0] && ch_active[1]) ? "Dual-Channel" :
++			      (ch_active[0] || ch_active[1]) ? "Single-Channel" : "None";
++	u32 total_gib = (u32)(total_mib / 1024);
++	u32 rem_mib = (u32)(total_mib % 1024);
++
++	bool has_ecc = host_ecc && (populated_cnt > 0) && all_dimms_ecc;
++	if (rem_mib == 0) {
++		snprintf(info->mem_summary_line, sizeof(info->mem_summary_line),
++			 "Memory: %u GiB (%llu MiB) DDR3-%u | %s | %s (%d/4 slots)",
++			 total_gib, (unsigned long long)total_mib, active_mts,
++			 ch_mode, has_ecc ? "ECC Active" : "Non-ECC", populated_cnt);
++	} else {
++		snprintf(info->mem_summary_line, sizeof(info->mem_summary_line),
++			 "Memory: %llu MiB DDR3-%u | %s | %s (%d/4 slots)",
++			 (unsigned long long)total_mib, active_mts,
++			 ch_mode, has_ecc ? "ECC Active" : "Non-ECC", populated_cnt);
++	}
++
++	snprintf(info->mem_summary_help, sizeof(info->mem_summary_help),
++		 "Active Total: %llu MiB across %d/4 DIMMs | Max Board Capacity: %u MiB | "
++		 "Configured Clock: %u MT/s | Channels: Ch0=%s Ch1=%s%s",
++		 (unsigned long long)total_mib, populated_cnt, mem->max_capacity_mib,
++		 active_mts, ch_active[0] ? "Active" : "Empty", ch_active[1] ? "Active" : "Empty",
++		 (host_ecc && !has_ecc) ? " | Host ECC Capable" : "");
++}
++
++static void append_str(char *dst, size_t dst_sz, const char *piece)
++{
++	size_t cur = strlen(dst);
++	if (cur + 2 >= dst_sz)
++		return;
++	if (cur > 0)
++		snprintf(dst + cur, dst_sz - cur, ", %s", piece);
++	else
++		snprintf(dst, dst_sz, "%s", piece);
++}
++
++static void collect_pci_and_io(struct p8c_hw_info *info)
++{
++	char gfx_buf[160] = "";
++	char net_buf[160] = "";
++	char addin_buf[160] = "";
++	int nic_cnt = 0;
++	int addin_cnt = 0;
++	bool has_fw = false;
++	bool has_ahci = false;
++	bool has_xhci = false;
++	int ehci_cnt = 0;
++	bool has_hda = false;
++	bool has_mei = false;
++	int ahci_ports = 0;
++
++	for (struct device *dev = all_devices; dev; dev = dev->next) {
++		if (!dev->enabled || dev->path.type != DEVICE_PATH_PCI || !dev->upstream)
++			continue;
++
++		u8 bus = dev->upstream->secondary;
++		u8 slot = PCI_SLOT(dev->path.pci.devfn);
++		u8 func = PCI_FUNC(dev->path.pci.devfn);
++		u16 vid = dev->vendor;
++		u16 did = dev->device;
++		u32 cls = dev->class;
++		u8 base_cls = (cls >> 16) & 0xff;
++		u16 sub_cls = (cls >> 8) & 0xffff;
++		char item[64];
++		char lnk[24];
++
++		if (bus == 0 && slot == 0x16 && func == 0)
++			has_mei = true;
++
++		if (base_cls == 0x03) {
++			if (bus == 0 && slot == 2 && func == 0) {
++				snprintf(item, sizeof(item), "Intel IGD [%04x:%04x]", vid, did);
++			} else {
++				get_pcie_link_str(dev, lnk, sizeof(lnk));
++				snprintf(item, sizeof(item), "GPU %02x:%02x.%x [%04x:%04x %s]",
++					 bus, slot, func, vid, did, lnk);
++			}
++			append_str(gfx_buf, sizeof(gfx_buf), item);
++		} else if (base_cls == 0x02) {
++			nic_cnt++;
++			get_pcie_link_str(dev, lnk, sizeof(lnk));
++			snprintf(item, sizeof(item), "%02x:%02x.%x [%04x:%04x %s]",
++				 bus, slot, func, vid, did, lnk);
++			append_str(net_buf, sizeof(net_buf), item);
++		} else if (sub_cls == 0x0c00) {
++			has_fw = true;
++			snprintf(item, sizeof(item), "FireWire %02x:%02x.%x [%04x:%04x]",
++				 bus, slot, func, vid, did);
++			append_str(net_buf, sizeof(net_buf), item);
++		} else if (bus == 0 && slot == 0x1f && func == 2) {
++			has_ahci = true;
++			u32 abar = pci_read_config32(dev, 0x24) & ~0x7ffU;
++			if (abar && !(pci_read_config32(dev, 0x24) & 1)) {
++				u32 pi = read32((void *)(uintptr_t)(abar + 0x0c));
++				for (int p = 0; p < 6; p++) {
++					if (!(pi & (1U << p)))
++						continue;
++					u32 ssts = read32((void *)(uintptr_t)(abar + 0x128 + p * 0x80));
++					if ((ssts & 0xf) == 3)
++						ahci_ports++;
++				}
++			}
++		} else if (bus == 0 && slot == 0x14 && func == 0) {
++			has_xhci = true;
++		} else if (bus == 0 && (slot == 0x1a || slot == 0x1d) && func == 0) {
++			ehci_cnt++;
++		} else if (bus == 0 && slot == 0x1b && func == 0) {
++			has_hda = true;
++		} else if (bus > 0 && base_cls != 0x06) {
++			addin_cnt++;
++			get_pcie_link_str(dev, lnk, sizeof(lnk));
++			const char *tag = (sub_cls == 0x0108) ? "NVMe" :
++					  (base_cls == 0x01)   ? "Stor" : "Dev";
++			snprintf(item, sizeof(item), "%s %02x:%02x.%x [%04x:%04x %s]",
++				 tag, bus, slot, func, vid, did, lnk);
++			append_str(addin_buf, sizeof(addin_buf), item);
++		}
++	}
++
++	if (!gfx_buf[0])
++		snprintf(gfx_buf, sizeof(gfx_buf), "None");
++	struct device *peg10 = pcidev_on_root(1, 0);
++	u32 peg_cfg = peg10 ? ((pci_read_config32(peg10, 0x504) >> 16) & 3U) : 3U;
++	unsigned int peg_mode = get_uint_option("peg_bifurcation", 0);
++	const char *peg_str = (peg_mode == 3) ? "Manual x8/x4/x4" :
++			      (peg_mode == 2) ? "Force x8/x8" :
++			      (peg_mode == 1) ? "Force 1x16 Gen3" :
++			      (peg_cfg == 3)  ? "Auto 1x16" : "Auto x8/x8";
++
++	snprintf(info->pcie_gfx_line, sizeof(info->pcie_gfx_line),
++		 "Display (%s): %s", peg_str, gfx_buf);
++	snprintf(info->pcie_gfx_help, sizeof(info->pcie_gfx_help),
++		 "PEG Mode: %s (CFG[6:5]=%u) | Display: %s", peg_str, peg_cfg, gfx_buf);
++
++	snprintf(info->net_fw_line, sizeof(info->net_fw_line),
++		 "LAN: %d GbE (%s) | FireWire: %s",
++		 nic_cnt, nic_cnt >= 2 ? "Dual 82574L" : (nic_cnt ? "Active" : "None"),
++		 has_fw ? "VIA VT6308S (05:03.0)" : "Absent");
++	snprintf(info->net_fw_help, sizeof(info->net_fw_help),
++		 "%s", net_buf[0] ? net_buf : "No Ethernet or IEEE 1394 devices detected.");
++
++	if (addin_cnt == 0) {
++		snprintf(info->addin_pci_line, sizeof(info->addin_pci_line),
++			 "Add-In PCIe/PCI Cards: None installed");
++		snprintf(info->addin_pci_help, sizeof(info->addin_pci_help),
++			 "No extra NVMe/SATA/SAS/PCI expansion cards detected in PEG/RP/PCI slots.");
++	} else {
++		snprintf(info->addin_pci_line, sizeof(info->addin_pci_line),
++			 "Add-In Cards (%d): %s", addin_cnt, addin_buf);
++		snprintf(info->addin_pci_help, sizeof(info->addin_pci_help),
++			 "%s", addin_buf);
++	}
++
++	snprintf(info->sata_usb_line, sizeof(info->sata_usb_line),
++		 "SATA: %s (%d/6 linked) | USB: %s + %dx EHCI",
++		 has_ahci ? "C216 AHCI" : "None", ahci_ports,
++		 has_xhci ? "xHCI USB3" : "No xHCI", ehci_cnt);
++	snprintf(info->sata_usb_help, sizeof(info->sata_usb_help),
++		 "C216 PCH 00:1f.2 AHCI (%d active SATA drives), 00:14.0 USB 3.0 xHCI, 00:1a/1d USB 2.0 EHCI.",
++		 ahci_ports);
++
++	struct device *hb = pcidev_on_root(0, 0);
++	u32 capid_a = hb ? pci_read_config32(hb, 0xe4) : 0;
++	bool vtd_cap = !(capid_a & (1U << 23));
++
++	snprintf(info->ports_me_line, sizeof(info->ports_me_line),
++		 "I/O: COM1(3F8) LPT1(378) %s PS/2 | VT-d: %s | ME: %s",
++		 has_hda ? "ALC892" : "NoHDA",
++		 vtd_cap ? "ON" : "OFF",
++		 has_mei ? "Active" : "Disabled/Hidden");
++	snprintf(info->ports_me_help, sizeof(info->ports_me_help),
++		 "NCT6776F COM1 (0x3f8 IRQ4), LPT1 (0x378 IRQ5), Combo PS/2 (0x60/64), "
++		 "Realtek ALC892 HDA (00:1b.0), VT-d DMAR, Intel ME %s.",
++		 has_mei ? "PCI 00:16.0 visible" : "disabled/hidden");
++}
++
++const struct p8c_hw_info *p8c_collect_hw_info(bool refresh_hwm)
++{
++	if (!g_hw_info.collected) {
++		const char *extra = coreboot_extra_version;
++		while (*extra == '-')
++			extra++;
++		snprintf(g_hw_info.board_line, sizeof(g_hw_info.board_line),
++			 "Board: ASUS P8C WS (C216) | Coreboot%s%s",
++			 extra[0] ? " " : "", extra);
++		snprintf(g_hw_info.board_help, sizeof(g_hw_info.board_help),
++			 "Coreboot %s (%s) + MrChromebox EDK2 + iPXE + ReBAR34 + Above4G",
++			 coreboot_version, coreboot_build);
++
++		char brand[49];
++		memset(brand, 0, sizeof(brand));
++		fill_processor_name(brand);
++		trim_ws(brand);
++
++		int logical_cpus = dev_count_cpu();
++		if (logical_cpus <= 0)
++			logical_cpus = 1;
++		int cores = (cpuid_ebx(1) >> 16) & 0xff;
++		u32 eax_b = cpuid_ext(0x0b, 0).ebx & 0xffff;
++		int smt = eax_b > 0 ? eax_b : 1;
++		int phys_cores = (logical_cpus >= smt) ? (logical_cpus / smt) : cores;
++		if (phys_cores <= 0)
++			phys_cores = logical_cpus;
++
++		msr_t pinfo = rdmsr(MSR_PLATFORM_INFO);
++		u32 base_mhz = ((pinfo.lo >> 8) & 0xff) * 100U;
++		msr_t turbo_lim = rdmsr(MSR_TURBO_RATIO_LIMIT);
++		u32 turbo_1c_mhz = (turbo_lim.lo & 0xff) * 100U;
++		const bool turbo_en = get_uint_option("cpu_turbo", 1);
++
++		u32 ecx1 = cpuid_ecx(1);
++		bool has_vmx = !!(ecx1 & (1U << 5));
++		bool has_aes = !!(ecx1 & (1U << 25));
++		bool has_txt = !!(ecx1 & (1U << 6));
++
++		snprintf(g_hw_info.cpu_line, sizeof(g_hw_info.cpu_line),
++			 "CPU: %s (%dC/%dT, %u-%u MHz)",
++			 brand, phys_cores, logical_cpus, base_mhz,
++			 turbo_en && turbo_1c_mhz ? turbo_1c_mhz : base_mhz);
++		snprintf(g_hw_info.cpu_help, sizeof(g_hw_info.cpu_help),
++			 "%s | Base=%u MHz 1C-Turbo=%u MHz (%s) | VT-x=%s AES=%s TXT=%s | TjMax=%uC",
++			 brand, base_mhz, turbo_1c_mhz,
++			 turbo_en ? "ON" : "OFF",
++			 has_vmx ? "ON" : "OFF",
++			 has_aes ? "ON" : "OFF",
++			 has_txt ? "ON" : "OFF",
++			 (u32)((rdmsr(MSR_TEMPERATURE_TARGET).lo >> 16) & 0xff));
++
++		collect_memory_info(&g_hw_info);
++		collect_pci_and_io(&g_hw_info);
++
++		msr_t punit = rdmsr(MSR_PKG_POWER_SKU_UNIT);
++		u32 p_unit = 2U << ((punit.lo & 0xfU) ? ((punit.lo & 0xfU) - 1U) : 0U);
++		msr_t plim = rdmsr(MSR_PKG_POWER_LIMIT);
++		msr_t psku = rdmsr(MSR_PKG_POWER_SKU);
++		u32 pl1_w = (plim.lo & 0x7fffU) / p_unit;
++		u32 pl2_w = (plim.hi & 0x7fffU) / p_unit;
++		u32 sku_tdp_w = (psku.lo & 0x7fffU) / p_unit;
++		bool turbo_unlocked = !!(pinfo.lo & PLATFORM_INFO_SET_TURBO_LIMIT);
++		u32 b1 = (turbo_lim.lo >>  0) & 0xff;
++		u32 b2 = (turbo_lim.lo >>  8) & 0xff;
++		u32 b3 = (turbo_lim.lo >> 16) & 0xff;
++		u32 b4 = (turbo_lim.lo >> 24) & 0xff;
++
++		g_hw_info.ocmr_active = p8c_ocmr_is_active();
++		g_hw_info.ocmr_reason = p8c_ocmr_get_reason();
++		const char *ocmr_str = g_hw_info.ocmr_active ? "SAFE-MODE ACTIVE" :
++				       (get_uint_option("ocmr_enable", 1) ? "Armed" : "Off");
++
++		snprintf(g_hw_info.power_ocmr_line, sizeof(g_hw_info.power_ocmr_line),
++			 "Power/OCMR: PL1=%uW PL2=%uW (%s) | OCMR=%s | Recovery: Shell+iPXE",
++			 pl1_w, pl2_w, turbo_unlocked ? "Unlocked OC" : "Locked Xeon", ocmr_str);
++		snprintf(g_hw_info.power_ocmr_help, sizeof(g_hw_info.power_ocmr_help),
++			 "SKU TDP=%uW PL1=%uW PL2=%uW | Turbo Bins 1C..4C: %ux/%ux/%ux/%ux (%s) | "
++			 "OCMR=%s (reason=0x%02x) | DEL: Boot Menu (UEFI Shell, iPXE)",
++			 sku_tdp_w, pl1_w, pl2_w, b1, b2, b3, b4,
++			 turbo_unlocked ? "Unlocked" : "CPU Fused Locked",
++			 ocmr_str, g_hw_info.ocmr_reason);
++
++		g_hw_info.collected = true;
++	}
++
++	if (refresh_hwm || !g_hw_info.hwm_line[0])
++		collect_hwm_snapshot(&g_hw_info);
++
++	return &g_hw_info;
++}
++
++void p8c_log_hw_info(void)
++{
++	if (g_hw_logged)
++		return;
++	const struct p8c_hw_info *hw = p8c_collect_hw_info(true);
++	g_hw_logged = true;
++
++	printk(BIOS_NOTICE, "HWINFO: %s\n", hw->board_line);
++	printk(BIOS_NOTICE, "HWINFO: %s\n", hw->cpu_line);
++	printk(BIOS_NOTICE, "HWINFO: %s\n", hw->mem_summary_line);
++	for (int i = 0; i < 4; i++)
++		printk(BIOS_NOTICE, "HWINFO:   %s\n", hw->dimm_line[i]);
++	printk(BIOS_NOTICE, "HWINFO: %s\n", hw->pcie_gfx_line);
++	printk(BIOS_NOTICE, "HWINFO: %s\n", hw->net_fw_line);
++	printk(BIOS_NOTICE, "HWINFO: %s\n", hw->addin_pci_line);
++	printk(BIOS_NOTICE, "HWINFO: %s\n", hw->sata_usb_line);
++	printk(BIOS_NOTICE, "HWINFO: %s\n", hw->ports_me_line);
++	printk(BIOS_NOTICE, "HWINFO: %s\n", hw->power_ocmr_line);
++	printk(BIOS_NOTICE, "HWINFO: %s\n", hw->hwm_line);
++}
+diff --git a/src/mainboard/asus/p8x7x-series/variants/p8c_ws/hw_info.h b/src/mainboard/asus/p8x7x-series/variants/p8c_ws/hw_info.h
+new file mode 100644
+index 00000000..71d53597
+--- /dev/null
++++ b/src/mainboard/asus/p8x7x-series/variants/p8c_ws/hw_info.h
+@@ -0,0 +1,40 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef P8C_WS_HW_INFO_H
++#define P8C_WS_HW_INFO_H
++
++#include <types.h>
++
++struct p8c_hw_info {
++	bool collected;
++	char board_line[112];
++	char board_help[160];
++	char cpu_line[112];
++	char cpu_help[160];
++	char mem_summary_line[112];
++	char mem_summary_help[160];
++	char dimm_line[4][112];
++	char dimm_help[4][160];
++	bool dimm_populated[4];
++	bool ocmr_active;
++	u8 ocmr_reason;
++	char pcie_gfx_line[112];
++	char pcie_gfx_help[200];
++	char net_fw_line[112];
++	char net_fw_help[200];
++	char addin_pci_line[112];
++	char addin_pci_help[200];
++	char sata_usb_line[112];
++	char sata_usb_help[200];
++	char ports_me_line[112];
++	char ports_me_help[200];
++	char hwm_line[112];
++	char hwm_help[200];
++	char power_ocmr_line[112];
++	char power_ocmr_help[200];
++};
++
++const struct p8c_hw_info *p8c_collect_hw_info(bool refresh_hwm);
++void p8c_log_hw_info(void);
++
++#endif
+diff --git a/src/mainboard/asus/p8x7x-series/variants/p8c_ws/ocmr.h b/src/mainboard/asus/p8x7x-series/variants/p8c_ws/ocmr.h
+new file mode 100644
+index 00000000..8bd05380
+--- /dev/null
++++ b/src/mainboard/asus/p8x7x-series/variants/p8c_ws/ocmr.h
+@@ -0,0 +1,33 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef P8C_WS_OCMR_H
++#define P8C_WS_OCMR_H
++
++#include <pc80/mc146818rtc.h>
++#include <types.h>
++
++/* Unchecksummed CMOS scratchpad bytes (CMOS_POST occupies 0x70..0x7a; checksum 0x7b..0x7c) */
++#define CMOS_OCMR_STATE		0x6c
++#define CMOS_OCMR_REASON	0x6d
++
++#define OCMR_MAGIC		0xa0
++#define OCMR_MAGIC_MASK		0xf0
++#define OCMR_FAIL_MASK		0x03
++#define OCMR_FLAG_ACTIVE	(1 << 2)
++
++#define OCMR_REASON_TCO		(1 << 0)
++#define OCMR_REASON_PRBTNOR	(1 << 1)
++#define OCMR_REASON_BOOTLOOP	(1 << 2)
++
++static inline bool p8c_ocmr_is_active(void)
++{
++	u8 st = cmos_read(CMOS_OCMR_STATE);
++	return (st & (OCMR_MAGIC_MASK | OCMR_FLAG_ACTIVE)) == (OCMR_MAGIC | OCMR_FLAG_ACTIVE);
++}
++
++static inline u8 p8c_ocmr_get_reason(void)
++{
++	return cmos_read(CMOS_OCMR_REASON);
++}
++
++#endif
+diff --git a/src/mainboard/asus/p8x7x-series/variants/p8c_ws/overridetree.cb b/src/mainboard/asus/p8x7x-series/variants/p8c_ws/overridetree.cb
+index a8e60299..ab74eccd 100644
+--- a/src/mainboard/asus/p8x7x-series/variants/p8c_ws/overridetree.cb
++++ b/src/mainboard/asus/p8x7x-series/variants/p8c_ws/overridetree.cb
+@@ -1,32 +1,37 @@
+ ## SPDX-License-Identifier: GPL-2.0-only
+ 
+ chip northbridge/intel/sandybridge
++	# Lock native raminit ceiling to DDR3-1600 (800 MHz), matching stock BIOS 3703
++	register "max_mem_clock_mhz" = "800"
+ 	device domain 0 on
+ 		device ref peg11 on  end	# PCIEX16_2 (electrical x8)
++		device ref peg12 on  end	# Optional x4 bifurcation target
+ 		device ref peg60 on  end	# PCIEX16_3 (electrical x4)
+ 		subsystemid 0x1043 0x84ca inherit
+ 		chip southbridge/intel/bd82x6x
++			register "gen2_dec" = "LPC_IO(0x0a00, 0x100)"
++			# Exact stock BIOS 3703 USBIR00..13 & USBOCM1/2 tuning
+ 			register "usb_port_config" = "{
+-				{ 1, 0, 0 },
+-				{ 1, 0, 0 },
+-				{ 1, 0, 1 },
+-				{ 1, 0, 1 },
+-				{ 1, 0, 2 },
+-				{ 1, 0, 2 },
+-				{ 1, 0, 3 },
+-				{ 1, 0, 3 },
+-				{ 1, 0, 4 },
+-				{ 1, 0, 4 },
+-				{ 1, 0, 6 },
+-				{ 1, 0, 5 },
+-				{ 1, 0, 5 },
+-				{ 1, 0, 6 }
++				{ 1, 7,     0 },
++				{ 1, 7,     0 },
++				{ 1, 7,     1 },
++				{ 1, 7,     1 },
++				{ 1, 2,     2 },
++				{ 1, 2,     2 },
++				{ 1, 2,     3 },
++				{ 1, 11,    3 },
++				{ 1, 2,     4 },
++				{ 1, 2,     4 },
++				{ 1, 7,     6 },
++				{ 1, 7,     5 },
++				{ 1, 0x5fb, 5 },
++				{ 1, 0x5fb, 6 }
+ 			}"
+ 			device ref pcie_rp1 on  end	# PCIEX16_4 (electrical x4)
+ 			device ref pcie_rp5 on  end	# PCIEX1_1
+-			device ref pcie_rp6 on  end	# 82574 GbE #1
+-			device ref pcie_rp7 on  end	# 82574 GbE #2
+-			device ref pci_bridge on  end
++			device ref pcie_rp6 on  end	# 82574L GbE #1
++			device ref pcie_rp7 on  end	# 82574L GbE #2
++			device ref pci_bridge on  end	# VIA VT6308S FireWire + PCI
+ 			device ref lpc on
+ 				chip superio/nuvoton/nct6776
+ 					device pnp 2e.0   off end # Floppy
+@@ -36,7 +41,7 @@ chip northbridge/intel/sandybridge
+ 						drq 0x74 = 4      # No DMA
+ 						irq 0xf0 = 0x3c   # Printer mode
+ 					end
+-					device pnp 2e.2   on      # UART A
++					device pnp 2e.2   on      # UART A (COM1)
+ 						io  0x60 = 0x03f8
+ 						irq 0x70 = 4
+ 					end
+@@ -71,13 +76,19 @@ chip northbridge/intel/sandybridge
+ 					device pnp 2e.609 on  end # GPIO6
+ 					device pnp 2e.709 off end # GPIO7
+ 					device pnp 2e.a   on      # ACPI
++						irq 0xe0 = 0x01
++						irq 0xe5 = 0x02
+ 						irq 0xe6 = 0x0c
+ 						irq 0xe7 = 0x11
++						irq 0xf1 = 0xd0
+ 						irq 0xf2 = 0x5d
+ 					end
+ 					device pnp 2e.b   on      # HWM, LED
+ 						io  0x60 = 0x0290
+ 						io  0x62 = 0x0000
++						irq 0xe0 = 0x7f
++						irq 0xe1 = 0x7f
++						irq 0xf3 = 0xa4
+ 					end
+ 					device pnp 2e.d   off end # VID
+ 					device pnp 2e.e   off end # CIR wake-up
+diff --git a/src/mainboard/asus/p8x7x-series/variants/p8c_ws/pci.asl b/src/mainboard/asus/p8x7x-series/variants/p8c_ws/pci.asl
+index e382c7ba..cac99ea3 100644
+--- a/src/mainboard/asus/p8x7x-series/variants/p8c_ws/pci.asl
++++ b/src/mainboard/asus/p8x7x-series/variants/p8c_ws/pci.asl
+@@ -5,7 +5,7 @@
+ Device (PCIB)
+ {
+ 	Name (_ADR, 0x001E0000)
+-	Name (_PRW, Package(){ 13, 4 }) // Power Resources for Wake
++	Name (_PRW, Package(){ 0x0b, 4 }) // Power Resources for Wake (GPE0 PME#)
+ 
+ 	Method (_PRT)  // _PRT: PCI Interrupt Routing Table
+ 	{
+diff --git a/src/mainboard/asus/p8x7x-series/variants/p8c_ws/smihandler.c b/src/mainboard/asus/p8x7x-series/variants/p8c_ws/smihandler.c
+new file mode 100644
+index 00000000..7274c4d1
+--- /dev/null
++++ b/src/mainboard/asus/p8x7x-series/variants/p8c_ws/smihandler.c
+@@ -0,0 +1,73 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <acpi/acpi.h>
++#include <arch/io.h>
++#include <cpu/x86/smm.h>
++#include <device/pnp_ops.h>
++#include <option.h>
++#include <southbridge/intel/bd82x6x/pch.h>
++#include <superio/nuvoton/common/nuvoton.h>
++#include <superio/nuvoton/nct6776/nct6776.h>
++
++#define SIO_GLOBAL	PNP_DEV(CONFIG_SUPERIO_NUVOTON_PNP_BASE, 0)
++#define ACPI_DEV	PNP_DEV(CONFIG_SUPERIO_NUVOTON_PNP_BASE, NCT6776_ACPI)
++#define DSLP_DEV	PNP_DEV(CONFIG_SUPERIO_NUVOTON_PNP_BASE, 0x16)
++
++static void set_pch_gpio27_blink(bool enable)
++{
++	const u16 gpiobase = DEFAULT_GPIOBASE;
++
++	if (enable) {
++		outl(inl(gpiobase + 0x00) | BIT(27), gpiobase + 0x00);
++		outl(inl(gpiobase + 0x04) & ~BIT(27), gpiobase + 0x04);
++		outl(inl(gpiobase + 0x0c) | BIT(27), gpiobase + 0x0c);
++		outl(inl(gpiobase + 0x18) | BIT(27), gpiobase + 0x18);
++	} else {
++		outl(inl(gpiobase + 0x18) & ~BIT(27), gpiobase + 0x18);
++	}
++}
++
++void mainboard_smi_sleep(u8 slp_typ)
++{
++	if (slp_typ < ACPI_S1)
++		return;
++
++	const bool erp = get_uint_option("erp_ready", 0);
++	const bool s3_blink = get_uint_option("s3_pled_blink", 1);
++
++	nuvoton_pnp_enter_conf_state(SIO_GLOBAL);
++
++	if (slp_typ == ACPI_S1 || slp_typ == ACPI_S3) {
++		/* Match stock ProjectSxSMI.efi: DRAM power in S3 + GPO_BLINK on PLED (GPIO27) */
++		pnp_set_logical_device(ACPI_DEV);
++		pnp_unset_and_set_config(ACPI_DEV, 0xe4, 0, BIT(4));
++
++		pnp_set_logical_device(DSLP_DEV);
++		pnp_unset_and_set_config(DSLP_DEV, 0x30, BIT(0), 0);
++
++		set_pch_gpio27_blink(s3_blink);
++	} else if (slp_typ == ACPI_S4 || slp_typ == ACPI_S5) {
++		set_pch_gpio27_blink(false);
++
++		/* Match stock ASUS_EUPSxSMI.efi: PCH GPIO31 (EUP_CTRL) HIGH + LDN 0x16 Deep Sleep */
++		if (erp) {
++			const u16 gpiobase = DEFAULT_GPIOBASE;
++			outl(inl(gpiobase + 0x00) | BIT(31), gpiobase + 0x00);
++			outl(inl(gpiobase + 0x04) & ~BIT(31), gpiobase + 0x04);
++			outl(inl(gpiobase + 0x0c) | BIT(31), gpiobase + 0x0c);
++		}
++
++		pnp_set_logical_device(DSLP_DEV);
++		pnp_write_config(DSLP_DEV, 0x30,
++				 (pnp_read_config(DSLP_DEV, 0x30) & ~0x01) | (erp ? 0x01 : 0x00));
++		pnp_write_config(DSLP_DEV, 0xe2, 0x0a);
++	}
++
++	if (slp_typ == ACPI_S5) {
++		pnp_set_logical_device(ACPI_DEV);
++		pnp_unset_and_set_config(ACPI_DEV, 0xe0, BIT(6), 0);
++		pnp_unset_and_set_config(ACPI_DEV, 0xe6, 0, BIT(4));
++	}
++
++	nuvoton_pnp_exit_conf_state(SIO_GLOBAL);
++}
+diff --git a/src/mainboard/asus/p8x7x-series/variants/p8c_ws/wol.asl b/src/mainboard/asus/p8x7x-series/variants/p8c_ws/wol.asl
+new file mode 100644
+index 00000000..c6fc8e6a
+--- /dev/null
++++ b/src/mainboard/asus/p8x7x-series/variants/p8c_ws/wol.asl
+@@ -0,0 +1,47 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++/*
++ * ASUS P8C WS Wake-on-LAN / Wake-on-PCIe (S3/S4/S5) ACPI _PRW definitions:
++ * Dual Intel 82574L GbE controllers sit behind PCH RP06 & RP07, and expansion
++ * PCIe slots sit on PEGP/PEG1/PEG2/PEG6 and RP01/RP05 (GPE 0x09 PCI_EXP).
++ */
++
++Scope (\_SB.PCI0.PEGP)
++{
++	Name (_PRW, Package () { 0x09, 4 })
++}
++
++Scope (\_SB.PCI0.PEG1)
++{
++	Name (_PRW, Package () { 0x09, 4 })
++}
++
++Scope (\_SB.PCI0.PEG2)
++{
++	Name (_PRW, Package () { 0x09, 4 })
++}
++
++Scope (\_SB.PCI0.PEG6)
++{
++	Name (_PRW, Package () { 0x09, 4 })
++}
++
++Scope (\_SB.PCI0.RP01)
++{
++	Name (_PRW, Package () { 0x09, 4 })
++}
++
++Scope (\_SB.PCI0.RP05)
++{
++	Name (_PRW, Package () { 0x09, 4 })
++}
++
++Scope (\_SB.PCI0.RP06)
++{
++	Name (_PRW, Package () { 0x09, 4 })
++}
++
++Scope (\_SB.PCI0.RP07)
++{
++	Name (_PRW, Package () { 0x09, 4 })
++}
+diff --git a/src/northbridge/intel/sandybridge/acpi.c b/src/northbridge/intel/sandybridge/acpi.c
+index 3ffab4d4..bbf5f56f 100644
+--- a/src/northbridge/intel/sandybridge/acpi.c
++++ b/src/northbridge/intel/sandybridge/acpi.c
+@@ -7,6 +7,7 @@
+ #include <arch/ioapic.h>
+ #include <device/device.h>
+ #include <device/pci_ops.h>
++#include <option.h>
+ #include "sandybridge.h"
+ #include <southbridge/intel/bd82x6x/pch.h>
+ 
+@@ -74,7 +75,7 @@ unsigned long northbridge_write_acpi_tables(const struct device *const dev,
+ 					    struct acpi_rsdp *const rsdp)
+ {
+ 	const u32 capid0_a = pci_read_config32(dev, CAPID0_A);
+-	if (capid0_a & (1 << 23))
++	if ((capid0_a & (1 << 23)) || !get_uint_option("vtd_enable", 1))
+ 		return current;
+ 
+ 	printk(BIOS_DEBUG, "ACPI:     * DMAR\n");
+diff --git a/src/northbridge/intel/sandybridge/early_init.c b/src/northbridge/intel/sandybridge/early_init.c
+index 1d8a1e8b..abaca0e9 100644
+--- a/src/northbridge/intel/sandybridge/early_init.c
++++ b/src/northbridge/intel/sandybridge/early_init.c
+@@ -5,6 +5,8 @@
+ #include <device/device.h>
+ #include <device/pci_ops.h>
+ #include <device/pci_def.h>
++#include <arch/pci_io_cfg.h>
++#include <delay.h>
+ #include <option.h>
+ #include <types.h>
+ 
+@@ -118,8 +120,80 @@ static void sandybridge_setup_graphics(void)
+ 	mchbar_setbits32(INTRDIRCTL, 1 << 4 | 1 << 5);
+ }
+ 
++static const char *peg_strap_name(u32 peg_cfg)
++{
++	switch (peg_cfg) {
++	case 3:
++		return "1x16";
++	case 2:
++		return "2x8";
++	case 0:
++		return "1x8+2x4";
++	default:
++		return "reserved";
++	}
++}
++
++static const char *peg_mode_name(unsigned int peg_mode)
++{
++	switch (peg_mode) {
++	case 0:
++		return "Auto";
++	case 1:
++		return "Force 1x16";
++	case 2:
++		return "Force 2x8";
++	case 3:
++		return "Manual 1x8+2x4";
++	default:
++		return "Unknown";
++	}
++}
++
++static void ivb_peg_dmi_recipe(void)
++{
++	const pci_devfn_t peg10 = PCI_DEV(0, 1, 0);
++	const u8 rev = pci_read_config8(HOST_BRIDGE, PCI_REVISION_ID);
++
++	/*
++	 * Ported from ASUS P8C WS 3703 SaInitPeim.efi PegDmiRecipe:
++	 * program per-bundle and per-lane AFE/Gen3 EQ tuning before
++	 * releasing offset calibration and link training.
++	 */
++	for (unsigned int b = 0; b < 8; b++) {
++		const u16 off = 0x20 * b;
++
++		if (rev >= 9)
++			pci_or_config32(peg10, 0x914 + off, 1U << 31);
++		pci_update_config32(peg10, 0x700 + off, 0x1ffff3ffU, 0x00001000U);
++		pci_and_config32(peg10, 0x904 + off, 0xfe3fffffU);
++		pci_update_config32(peg10, 0x90c + off, 0xfc11ffffU, 0x5U << 21);
++		pci_or_config32(peg10, 0x914 + off, 0x00000400U);
++	}
++
++	for (unsigned int l = 0; l < 16; l++) {
++		const u16 off = 0x10 * l;
++
++		pci_update_config32(peg10, 0xa00 + off, ~0x0c000000U, 0x00200000U);
++		pci_or_config32(peg10, 0xa04 + off, 0x00000800U);
++	}
++
++	/* Enable Gen3 Equalization */
++	pci_or_config32(peg10, 0xdd8, 1U << 14);
++}
++
+ static void start_peg_link_training(void)
+ {
++	static const struct {
++		pci_devfn_t dev;
++		u32 deven_bit;
++		bool is_peg1x;
++	} peg_ports[] = {
++		{ PCI_DEV(0, 1, 0), DEVEN_PEG10, true },
++		{ PCI_DEV(0, 1, 1), DEVEN_PEG11, true },
++		{ PCI_DEV(0, 1, 2), DEVEN_PEG12, true },
++		{ PCI_DEV(0, 6, 0), DEVEN_PEG60, false },
++	};
+ 	u32 deven;
+ 
+ 	const u16 base_rev = pci_read_config16(HOST_BRIDGE, PCI_DEVICE_ID) & BASE_REV_MASK;
+@@ -131,22 +205,82 @@ static void start_peg_link_training(void)
+ 		return;
+ 
+ 	deven = pci_read_config32(HOST_BRIDGE, DEVEN);
++	const unsigned int peg_mode = get_uint_option("peg_bifurcation", 0);
++	u32 peg_cfg = 3;
++	if (deven & DEVEN_PEG10)
++		peg_cfg = (pci_read_config32(PCI_DEV(0, 1, 0), 0x504) >> 16) & 0x3;
+ 
+ 	/*
+-	 * For each PEG device, set bit 5 to use three retries for OC (Offset Calibration).
+-	 * We also clear DEFER_OC (bit 16) in order to start PEG training.
++	 * Auto mode switches based on the latched hardware CFG[6:5] strap:
++	 *  - CFG=3 (1x16): keep PEG10 only (Gen3 x16)
++	 *  - CFG=2 (2x8):  keep PEG10 + PEG11 (x8/x8)
++	 *  - 1x8+2x4 (PEG12) is manual-only (peg_mode == 3) and stays disabled in Auto.
+ 	 */
++	u32 deven_mask = 0;
++	if (peg_mode == 0) {
++		if (peg_cfg == 3)
++			deven_mask |= DEVEN_PEG11 | DEVEN_PEG12;
++		else
++			deven_mask |= DEVEN_PEG12;
++	} else if (peg_mode == 1) {
++		deven_mask |= DEVEN_PEG11 | DEVEN_PEG12;
++	} else if (peg_mode == 2) {
++		deven_mask |= DEVEN_PEG12;
++	}
++
++	if (deven & deven_mask) {
++		deven &= ~deven_mask;
++		pci_write_config32(HOST_BRIDGE, DEVEN, deven);
++	}
++	printk(BIOS_INFO, "PEG: mode=%u (%s) strap=CFG[6:5]=%u (%s) DEVEN=0x%08x\n",
++	       peg_mode, peg_mode_name(peg_mode), peg_cfg, peg_strap_name(peg_cfg), deven);
++
++	/* Hold link training on all active PEG root ports while applying recipe */
++	for (size_t i = 0; i < ARRAY_SIZE(peg_ports); i++) {
++		if (deven & peg_ports[i].deven_bit)
++			pci_or_config32(peg_ports[i].dev, 0x250, 1U << 2);
++	}
++
+ 	if (deven & DEVEN_PEG10)
+-		pci_update_config32(PCI_DEV(0, 1, 0), AFE_PWRON, ~(1 << 16), 1 << 5);
++		ivb_peg_dmi_recipe();
++
++	for (size_t i = 0; i < ARRAY_SIZE(peg_ports); i++) {
++		if (!(deven & peg_ports[i].deven_bit))
++			continue;
++		if (peg_ports[i].is_peg1x) {
++			pci_and_config32(peg_ports[i].dev, 0xc38, 0xf3ffffffU);
++			pci_or_config32(peg_ports[i].dev, 0x258, 0x20000000U);
++			pci_update_config16(peg_ports[i].dev, 0xd0, 0xfff0U, 0x0003U);
++		} else {
++			pci_update_config16(peg_ports[i].dev, 0xd0, 0xfff0U, 0x0002U);
++		}
++	}
+ 
+-	if (deven & DEVEN_PEG11)
+-		pci_update_config32(PCI_DEV(0, 1, 1), AFE_PWRON, ~(1 << 16), 1 << 5);
++	/*
++	 * For each active PEG device, set bit 5 to use three retries for OC
++	 * (Offset Calibration) and clear DEFER_OC (bit 16).
++	 */
++	for (size_t i = 0; i < ARRAY_SIZE(peg_ports); i++) {
++		if (deven & peg_ports[i].deven_bit)
++			pci_update_config32(peg_ports[i].dev, AFE_PWRON, ~(1U << 16), 1U << 5);
++	}
+ 
+-	if (deven & DEVEN_PEG12)
+-		pci_update_config32(PCI_DEV(0, 1, 2), AFE_PWRON, ~(1 << 16), 1 << 5);
++	/* Brief settle / OC wait before releasing link training hold */
++	for (size_t i = 0; i < ARRAY_SIZE(peg_ports); i++) {
++		if (!(deven & peg_ports[i].deven_bit))
++			continue;
++		for (unsigned int ms = 0; ms < 20; ms++) {
++			if (!(pci_read_config16(peg_ports[i].dev, 0x11a) & 2))
++				break;
++			mdelay(1);
++		}
++	}
++	mdelay(2);
+ 
+-	if (deven & DEVEN_PEG60)
+-		pci_update_config32(PCI_DEV(0, 6, 0), AFE_PWRON, ~(1 << 16), 1 << 5);
++	for (size_t i = 0; i < ARRAY_SIZE(peg_ports); i++) {
++		if (deven & peg_ports[i].deven_bit)
++			pci_and_config32(peg_ports[i].dev, 0x250, ~(1U << 2));
++	}
+ }
+ 
+ void systemagent_early_init(void)
+@@ -182,6 +316,16 @@ void systemagent_early_init(void)
+ 	/* Device Enable, don't touch PEG bits */
+ 	pci_or_config32(HOST_BRIDGE, DEVEN, DEVEN_IGD);
+ 
++	if (pci_read_config16(PCI_DEV(0, 2, 0), PCI_VENDOR_ID) == 0xffff) {
++		mdelay(20);
++		pci_or_config32(HOST_BRIDGE, DEVEN, DEVEN_IGD);
++		mdelay(20);
++		printk(BIOS_DEBUG, "SA: IGD retry: DEVEN=%08x MMCONF=%08x CF8=%08x\n",
++		       pci_read_config32(HOST_BRIDGE, DEVEN),
++		       pci_read_config32(PCI_DEV(0, 2, 0), PCI_VENDOR_ID),
++		       pci_io_read_config32(PCI_DEV(0, 2, 0), PCI_VENDOR_ID));
++	}
++
+ 	sandybridge_setup_graphics();
+ 
+ 	/*
+diff --git a/src/northbridge/intel/sandybridge/gma.c b/src/northbridge/intel/sandybridge/gma.c
+index 2304a046..c316535f 100644
+--- a/src/northbridge/intel/sandybridge/gma.c
++++ b/src/northbridge/intel/sandybridge/gma.c
+@@ -640,8 +640,23 @@ static void gma_func0_disable(struct device *dev)
+ 	dev->enabled = 0;
+ }
+ 
++/*
++ * Ramstage on Sandy/Ivy Bridge is 32-bit; keep IGD MMIO BARs below 4 GiB
++ * even when CONFIG_ALWAYS_ALLOW_ABOVE_4G_ALLOCATION is enabled for add-in cards.
++ */
++static void gma_read_resources(struct device *dev)
++{
++	struct resource *res;
++
++	pci_dev_read_resources(dev);
++	for (res = dev->resource_list; res; res = res->next) {
++		if ((res->flags & IORESOURCE_MEM) && res->limit > 0xffffffffULL)
++			res->limit = 0xffffffffULL;
++	}
++}
++
+ struct device_operations sandybridge_gma_func0_ops = {
+-	.read_resources         = pci_dev_read_resources,
++	.read_resources         = gma_read_resources,
+ 	.set_resources          = pci_dev_set_resources,
+ 	.enable_resources       = pci_dev_enable_resources,
+ 	.acpi_fill_ssdt		= gma_generate_ssdt,
+diff --git a/src/northbridge/intel/sandybridge/northbridge.c b/src/northbridge/intel/sandybridge/northbridge.c
+index 0d691d93..dcd27e42 100644
+--- a/src/northbridge/intel/sandybridge/northbridge.c
++++ b/src/northbridge/intel/sandybridge/northbridge.c
+@@ -7,6 +7,7 @@
+ #include <commonlib/helpers.h>
+ #include <device/pci_ops.h>
+ #include <delay.h>
++#include <option.h>
+ #include <cpu/intel/model_206ax/model_206ax.h>
+ #include <cpu/x86/msr.h>
+ #include <device/device.h>
+@@ -277,16 +278,18 @@ static void disable_peg(void)
+ 	struct device *dev;
+ 	u32 reg;
+ 
++	const unsigned int peg_mode = get_uint_option("peg_bifurcation", 0);
++
+ 	dev = pcidev_on_root(0, 0);
+ 	reg = pci_read_config32(dev, DEVEN);
+ 
+ 	dev = pcidev_on_root(1, 2);
+-	if (!dev_is_active_bridge(dev)) {
++	if (!dev_is_active_bridge(dev) || peg_mode != 3) {
+ 		printk(BIOS_DEBUG, "Disabling PEG12.\n");
+ 		reg &= ~DEVEN_PEG12;
+ 	}
+ 	dev = pcidev_on_root(1, 1);
+-	if (!dev_is_active_bridge(dev)) {
++	if (!dev_is_active_bridge(dev) || peg_mode == 1) {
+ 		printk(BIOS_DEBUG, "Disabling PEG11.\n");
+ 		reg &= ~DEVEN_PEG11;
+ 	}
+diff --git a/src/northbridge/intel/sandybridge/pcie.c b/src/northbridge/intel/sandybridge/pcie.c
+index b14bad1c..f84be6e5 100644
+--- a/src/northbridge/intel/sandybridge/pcie.c
++++ b/src/northbridge/intel/sandybridge/pcie.c
+@@ -1,10 +1,16 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ 
++#include <arch/io.h>
++#include <assert.h>
++#include <console/console.h>
++#include <delay.h>
+ #include <device/device.h>
+ #include <device/pci.h>
+-#include <device/pciexp.h>
++#include <device/pci_def.h>
+ #include <device/pci_ids.h>
+-#include <assert.h>
++#include <device/pci_ops.h>
++#include <device/pciexp.h>
++#include <option.h>
+ 
+ static const char *pcie_acpi_name(const struct device *dev)
+ {
+@@ -41,13 +47,194 @@ static const char *pcie_acpi_name(const struct device *dev)
+ 	return NULL;
+ }
+ 
++static void sa_pcie_init(struct device *dev)
++{
++	pci_dev_init(dev);
++
++	if (!get_uint_option("pcie_acs_enable", 1))
++		return;
++
++	unsigned int cap = pciexp_find_extended_cap(dev, 0x000d, 0);
++	if (!cap)
++		return;
++
++	u16 acs_cap = pci_read_config16(dev, cap + 4);
++	u16 acs_ctl = acs_cap & 0x001f; /* SV | TB | RR | CR | UF */
++	pci_write_config16(dev, cap + 6, acs_ctl);
++	printk(BIOS_INFO, "PEG: ACS enabled on %s (cap=0x%04x ctl=0x%04x)\n",
++	       dev_path(dev), acs_cap, pci_read_config16(dev, cap + 6));
++}
++
++static void peg_retrain_link(struct device *dev, unsigned int target_gen)
++{
++	pci_update_config16(dev, 0xd0, 0xfff0U, target_gen & 0xfU);
++	pci_or_config16(dev, 0xb0, 1U << 5);
++
++	for (unsigned int ms = 0; ms < 250; ms++) {
++		if (!(pci_read_config16(dev, 0xb2) & (1U << 11)))
++			break;
++		mdelay(1);
++	}
++	mdelay(50);
++}
++
++static u8 nct6776_read(u8 ldn, u8 reg)
++{
++	if (ldn != 0xff) {
++		outb(0x07, 0x2e);
++		outb(ldn, 0x2f);
++	}
++	outb(reg, 0x2e);
++	return inb(0x2f);
++}
++
++static void nct6776_write(u8 ldn, u8 reg, u8 val)
++{
++	if (ldn != 0xff) {
++		outb(0x07, 0x2e);
++		outb(ldn, 0x2f);
++	}
++	outb(reg, 0x2e);
++	outb(val, 0x2f);
++}
++
++/*
++ * Stock ASUS P8C WS 3703 SaInitPeim.efi @ 0xfffe46f0..0xfffe4826 pulses
++ * NCT6776F GP85 (mask 0x20, PCIEX16_1 PERST#) or GP86 (mask 0x40, PCIEX16_2)
++ * low for 10ms when a PEG slot fails to train full width/speed.
++ */
++static void p8c_ws_pulse_peg_perst(u8 gpio_mask)
++{
++	if (!CONFIG(BOARD_ASUS_P8C_WS))
++		return;
++
++	outb(0x87, 0x2e);
++	outb(0x87, 0x2e);
++
++	const u8 global_2b = nct6776_read(0xff, 0x2b);
++	nct6776_write(0xff, 0x2b, global_2b | (u8)(gpio_mask << 1));
++
++	const u8 ldn9_30 = nct6776_read(0x09, 0x30);
++	nct6776_write(0x09, 0x30, ldn9_30 | 0x80);
++
++	const u8 ldn7_e0 = nct6776_read(0x07, 0xe0);
++	const u8 ldn7_e1 = nct6776_read(0x07, 0xe1);
++
++	/* Drive PERST# low for 10ms */
++	nct6776_write(0x07, 0xe0, ldn7_e0 & (u8)~gpio_mask);
++	nct6776_write(0x07, 0xe1, ldn7_e1 & (u8)~gpio_mask);
++	mdelay(10);
++
++	/* Deassert PERST# high and restore pin configuration */
++	nct6776_write(0x07, 0xe1, ldn7_e1 | gpio_mask);
++	nct6776_write(0x07, 0xe0, ldn7_e0 | gpio_mask);
++	nct6776_write(0x09, 0x30, ldn9_30);
++	nct6776_write(0xff, 0x2b, global_2b & (u8)~(gpio_mask << 1));
++
++	outb(0xaa, 0x2e);
++}
++
++static void sa_pcie_scan_bridge(struct device *dev)
++{
++	pciexp_scan_bridge(dev);
++
++	if (!dev || dev->path.type != DEVICE_PATH_PCI || !dev->upstream ||
++	    dev->upstream->secondary != 0)
++		return;
++
++	const u32 devfn = dev->path.pci.devfn;
++	if (devfn != PCI_DEVFN(1, 0) && devfn != PCI_DEVFN(1, 1) &&
++	    devfn != PCI_DEVFN(1, 2) && devfn != PCI_DEVFN(6, 0))
++		return;
++
++	const struct device *const peg10 = pcidev_on_root(1, 0);
++	const u32 peg_cfg = peg10 ? ((pci_read_config32(peg10, 0x504) >> 16) & 3) : 3;
++	const unsigned int peg_mode = get_uint_option("peg_bifurcation", 0);
++
++	u32 rx_det = pci_read_config32(dev, 0x214) & 0xffffU;
++	const u32 rp_lnkcap = pci_read_config32(dev, 0xac);
++	u16 rp_lnksta = pci_read_config16(dev, 0xb2);
++
++	unsigned int ep_max_spd = 0;
++	unsigned int ep_max_w = 0;
++	struct device *ep = (dev->downstream) ? dev->downstream->children : NULL;
++	if (ep && ep->enabled) {
++		const u16 ep_cap = pci_find_capability(ep, PCI_CAP_ID_PCIE);
++		if (ep_cap) {
++			const u32 ep_lnkcap = pci_read_config32(ep, ep_cap + 0x0c);
++			ep_max_spd = ep_lnkcap & 0xfU;
++			ep_max_w = (ep_lnkcap >> 4) & 0x3fU;
++		}
++	}
++
++	const unsigned int rp_max_spd = rp_lnkcap & 0xfU;
++	const unsigned int rp_max_w = (rp_lnkcap >> 4) & 0x3fU;
++
++	if (devfn == PCI_DEVFN(1, 0) && peg_mode != 2 && peg_mode != 3 &&
++	    peg_cfg == 3 && ep && ep_max_w >= 16) {
++		unsigned int cur_spd = rp_lnksta & 0xfU;
++		unsigned int cur_w = (rp_lnksta >> 4) & 0x3fU;
++		const unsigned int tgt = (ep_max_spd >= 3 && rp_max_spd >= 3) ? 3 : 2;
++
++		if (cur_w < 16 || cur_spd < tgt) {
++			printk(BIOS_NOTICE,
++			       "PEG10: initial link Gen%u x%u (rx_detect=0x%04x, EP max Gen%u x%u); retraining to Gen%u x16...\n",
++			       cur_spd, cur_w, rx_det, ep_max_spd, ep_max_w, tgt);
++			peg_retrain_link(dev, tgt);
++			rx_det = pci_read_config32(dev, 0x214) & 0xffffU;
++			rp_lnksta = pci_read_config16(dev, 0xb2);
++			cur_spd = rp_lnksta & 0xfU;
++			cur_w = (rp_lnksta >> 4) & 0x3fU;
++		}
++
++		if (cur_w < 16 && CONFIG(BOARD_ASUS_P8C_WS)) {
++			printk(BIOS_WARNING,
++			       "PEG10: width still x%u (rx_detect=0x%04x) after retrain; pulsing NCT6776F GP85 PERST# (10ms)...\n",
++			       cur_w, rx_det);
++			pci_or_config32(dev, 0x250, 1U << 2);
++			p8c_ws_pulse_peg_perst(0x20);
++			mdelay(100);
++			pci_and_config32(dev, 0x250, ~(1U << 2));
++
++			for (unsigned int ms = 0; ms < 200; ms++) {
++				if (pci_read_config16(dev, 0xb2) & (1U << 13))
++					break;
++				mdelay(1);
++			}
++			peg_retrain_link(dev, tgt);
++
++			for (unsigned int ms = 0; ms < 200; ms++) {
++				if (pci_read_config16(ep, PCI_VENDOR_ID) != 0xffffU)
++					break;
++				mdelay(1);
++			}
++			rx_det = pci_read_config32(dev, 0x214) & 0xffffU;
++			rp_lnksta = pci_read_config16(dev, 0xb2);
++		}
++	} else if (devfn == PCI_DEVFN(1, 1) && ep && ep_max_spd >= 3 && rp_max_spd >= 3) {
++		const unsigned int cur_spd = rp_lnksta & 0xfU;
++		if (cur_spd < 3) {
++			peg_retrain_link(dev, 3);
++			rx_det = pci_read_config32(dev, 0x214) & 0xffffU;
++			rp_lnksta = pci_read_config16(dev, 0xb2);
++		}
++	}
++
++	printk(BIOS_INFO,
++	       "PEG %s: mode=%u strap=CFG[6:5]=%u rx_detect=0x%04x LnkCap=Gen%u x%u LnkSta=Gen%u x%u (EP max Gen%u x%u)\n",
++	       dev_path(dev), peg_mode, peg_cfg, rx_det,
++	       rp_max_spd, rp_max_w,
++	       rp_lnksta & 0xfU, (rp_lnksta >> 4) & 0x3fU,
++	       ep_max_spd, ep_max_w);
++}
++
+ static struct device_operations device_ops = {
+ 	.read_resources		= pci_bus_read_resources,
+ 	.set_resources		= pci_dev_set_resources,
+ 	.enable_resources	= pci_bus_enable_resources,
+-	.scan_bus		= pciexp_scan_bridge,
++	.scan_bus		= sa_pcie_scan_bridge,
+ 	.reset_bus		= pci_bus_reset,
+-	.init			= pci_dev_init,
++	.init			= sa_pcie_init,
+ 	.ops_pci		= &pci_dev_ops_pci,
+ 	.acpi_name		= pcie_acpi_name,
+ };
+diff --git a/src/northbridge/intel/sandybridge/raminit.c b/src/northbridge/intel/sandybridge/raminit.c
+index b024c399..cf6f01f4 100644
+--- a/src/northbridge/intel/sandybridge/raminit.c
++++ b/src/northbridge/intel/sandybridge/raminit.c
+@@ -11,6 +11,7 @@
+ #include <device/pci_ops.h>
+ #include <device/smbus_host.h>
+ #include <cbmem.h>
++#include <option.h>
+ #include <timestamp.h>
+ #include <mrc_cache.h>
+ #include <southbridge/intel/bd82x6x/me.h>
+@@ -22,6 +23,9 @@
+ #include "raminit.h"
+ #include "raminit_common.h"
+ #include "sandybridge.h"
++#if CONFIG(BOARD_ASUS_P8C_WS)
++#include <mainboard/asus/p8x7x-series/variants/p8c_ws/ocmr.h>
++#endif
+ #include "chip.h"
+ 
+ /* FIXME: no support for 3-channel chipsets */
+@@ -345,6 +349,36 @@ static void init_dram_ddr3(bool s3resume, const u32 cpuid)
+ {
+ 	int me_uma_size, fast_boot, err;
+ 	bool cbmem_was_inited;
++	bool crippled_fallback = false;
++	static const struct {
++		u32 min_tck;
++		int init_pi;
++	} retry_cfg[] = {
++		{ 0,           0 }, /* step 0: default */
++		{ 0,          24 }, /* step 1: 1600/full, 2T, +24 PI on failing ch */
++		{ 0,         -24 }, /* step 2: 1600/full, 2T, -24 PI on failing ch */
++		{ TCK_666MHZ, 24 }, /* step 3: DDR3-1333, 2T, +24 PI on failing ch */
++		{ TCK_533MHZ, 24 }, /* step 4: DDR3-1066, 2T, +24 PI on failing ch */
++	};
++	const u32 retry_tag = (mchbar_read32(SSKPD_HI) >> 16) & 0xfff;
++	unsigned int retry_step = ((retry_tag & 0xff0) == 0xa50) ? (retry_tag & 0x7) : 0;
++	const int retry_ch = ((retry_tag & 0xff0) == 0xa50 && (retry_tag & 0x8)) ? 1 : 0;
++	if (retry_step >= ARRAY_SIZE(retry_cfg))
++		retry_step = 0;
++	const u32 step_tck = retry_cfg[retry_step].min_tck;
++	const int step_pi = retry_cfg[retry_step].init_pi;
++	const bool step_2t = (retry_step > 0);
++#if CONFIG(BOARD_ASUS_P8C_WS)
++	const bool ocmr_safe = p8c_ocmr_is_active();
++	const bool force_2t = ocmr_safe || get_uint_option("dram_force_2t", 0);
++#else
++	const bool ocmr_safe = false;
++	const bool force_2t = false;
++#endif
++	if (retry_step)
++		printk(BIOS_NOTICE,
++		       "RAMINIT: active step-down retry=%u ch%d (min_tCK=%u, 2T=1, init_pi=%d)\n",
++		       retry_step, retry_ch, step_tck, step_pi);
+ 	ramctr_timing ctrl;
+ 	spd_ddr3_raw_data spds[4];
+ 	size_t mrc_size = 0;
+@@ -412,7 +446,8 @@ static void init_dram_ddr3(bool s3resume, const u32 cpuid)
+ 		fast_boot = s3resume;
+ 	}
+ 
+-	if (fast_boot && intel_early_me_cpu_replaced())
++	if (fast_boot && (intel_early_me_cpu_replaced() || step_2t || ocmr_safe ||
++			  (force_2t && ctrl_cached->tCMD < 512)))
+ 		fast_boot = false;
+ 
+ 	if (fast_boot) {
+@@ -443,26 +478,60 @@ static void init_dram_ddr3(bool s3resume, const u32 cpuid)
+ 		mainboard_get_spd(spds, 0);
+ 		dram_find_spds_ddr3(spds, &ctrl);
+ 
++		if (step_tck > ctrl.tCK)
++			ctrl.tCK = step_tck;
++		if ((step_2t || force_2t) && ctrl.tCMD < 512)
++			ctrl.tCMD = 512;
++		if (retry_step > 0 && step_pi != 0) {
++			for (int sr = 0; sr < NUM_SLOTRANKS; sr++)
++				ctrl.timings[retry_ch][sr].pi_coding = step_pi;
++		}
++
+ 		err = try_init_dram_ddr3(&ctrl, fast_boot, s3resume, me_uma_size);
+ 	}
+ 
+ 	if (err) {
+-		/* Fallback: disable failing channel */
+-		printk(BIOS_ERR, "RAM training failed, trying fallback.\n");
+-		printram("Disable failing channel.\n");
+-
+-		/* Reset internal state */
+-		reinit_ctrl(&ctrl, cpuid);
++		const u32 failed_tck = ctrl.tCK;
++		const int failed_ch = GET_ERR_CHANNEL(err);
++		const int next_ch = (retry_step == 0) ? (failed_ch & 1) : retry_ch;
++		unsigned int next_step;
+ 
+-		/* Reset DDR3 frequency */
+-		dram_find_spds_ddr3(spds, &ctrl);
++		if (retry_step < 2) {
++			next_step = retry_step + 1;
++		} else {
++			next_step = retry_step + 1;
++			while (next_step < ARRAY_SIZE(retry_cfg) &&
++			       retry_cfg[next_step].min_tck <= failed_tck)
++				next_step++;
++		}
+ 
+-		/* Disable failing channel */
+-		disable_channel(&ctrl, GET_ERR_CHANNEL(err));
++		if (next_step < ARRAY_SIZE(retry_cfg)) {
++			printk(BIOS_WARNING,
++			       "RAMINIT: training failed on ch%d at tCK=%u (err=0x%x); resetting to step=%u ch%d (min_tCK=%u, 2T=1, init_pi=%d)\n",
++			       failed_ch, failed_tck, err, next_step, next_ch,
++			       retry_cfg[next_step].min_tck, retry_cfg[next_step].init_pi);
++			mchbar_clrsetbits32(SSKPD_HI, 0x0fff0000,
++					    (0x0a50U | ((next_ch & 1) << 3) | (next_step & 0x7)) << 16);
++			system_reset();
++		}
+ 
++		/* Last resort only: disable failing channel with 2T and do NOT cache crippled state */
++		printk(BIOS_ERR,
++		       "RAMINIT: all multi-channel retries exhausted; disabling ch%d (un-cached fallback)\n",
++		       failed_ch);
++		reinit_ctrl(&ctrl, cpuid);
++		dram_find_spds_ddr3(spds, &ctrl);
++		if (step_tck > ctrl.tCK)
++			ctrl.tCK = step_tck;
++		ctrl.tCMD = 512;
++		disable_channel(&ctrl, failed_ch);
++		crippled_fallback = true;
+ 		err = try_init_dram_ddr3(&ctrl, fast_boot, s3resume, me_uma_size);
+ 	}
+ 
++	/* Clear retry scratchpad once past training */
++	mchbar_clrbits32(SSKPD_HI, 0x0fff0000);
++
+ 	if (err)
+ 		die("raminit failed");
+ 
+@@ -517,8 +586,11 @@ static void init_dram_ddr3(bool s3resume, const u32 cpuid)
+ 	timestamp_add_now(TS_INITRAM_END);
+ 
+ 	cbmem_was_inited = !cbmem_recovery(s3resume);
+-	if (!fast_boot)
++	if (!fast_boot && !crippled_fallback && !ocmr_safe)
+ 		save_timings(&ctrl);
++	else if (crippled_fallback || ocmr_safe)
++		printk(BIOS_WARNING, "RAMINIT: skipping MRC cache save (%s)\n",
++		       ocmr_safe ? "OCMR safe mode" : "crippled single-channel fallback");
+ 	if (s3resume && !cbmem_was_inited) {
+ 		/* Failed S3 resume, reset to come up cleanly */
+ 		system_reset();
+diff --git a/src/northbridge/intel/sandybridge/raminit_common.c b/src/northbridge/intel/sandybridge/raminit_common.c
+index 3e1a3732..8e7fcb71 100644
+--- a/src/northbridge/intel/sandybridge/raminit_common.c
++++ b/src/northbridge/intel/sandybridge/raminit_common.c
+@@ -1476,7 +1476,7 @@ static int tx_dq_write_leveling(ramctr_timing *ctrl, int channel, int slotrank)
+ 	FOR_ALL_LANES {
+ 		struct run rn = get_longest_zero_run_bm(stats_bm[lane], MAX_TX_DQ + 1);
+ 
+-		if (rn.all || rn.length < 8) {
++		if (rn.all || rn.length < 24) {
+ 			printk(BIOS_EMERG, "tx_dq write leveling failed: %d, %d, %d\n",
+ 			       channel, slotrank, lane);
+ 			/*
+@@ -1665,9 +1665,22 @@ static int get_dqs_flyby_adjust(u64 val)
+ 	return 8;
+ }
+ 
++static bool is_valid_flyby_res(u64 val)
++{
++	if (val == 0)
++		return false;
++
++	for (int i = 0; i < 8; i++) {
++		const u8 b = (val >> (8 * i)) & 0xff;
++		if (b != 0x00 && b != 0xff && b != 0x0f && b != 0xf0)
++			return false;
++	}
++	return true;
++}
++
+ static void train_write_flyby(ramctr_timing *ctrl)
+ {
+-	int channel, slotrank, lane, old;
++	int channel, slotrank, lane;
+ 
+ 	const union gdcr_training_mod_reg training_mod = {
+ 		.dq_dqs_training_res = 1,
+@@ -1678,95 +1691,173 @@ static void train_write_flyby(ramctr_timing *ctrl)
+ 		fill_pattern1(ctrl, channel);
+ 	}
+ 	FOR_ALL_POPULATED_CHANNELS FOR_ALL_POPULATED_RANKS {
+-		/* Reset read and write WDB pointers */
+-		mchbar_write32(IOSAV_DATA_CTL_ch(channel), 0x10001);
++		int raw[NUM_LANES] = {0};
++		u64 lane_res[NUM_LANES] = {0};
++		u16 valid_mask = 0;
++		const u16 all_lanes_mask = (1U << ctrl->lanes) - 1;
+ 
+-		wait_for_iosav(channel);
++		FOR_ALL_LANES {
++			raw[lane] = ctrl->timings[channel][slotrank].lanes[lane].tx_dqs;
++		}
+ 
+-		iosav_write_misc_write_sequence(ctrl, channel, slotrank, 3, 1, 3, 3, 31);
++		for (int attempt = 0; attempt < 4 && valid_mask != all_lanes_mask; attempt++) {
++			/* Reset read and write WDB pointers */
++			mchbar_write32(IOSAV_DATA_CTL_ch(channel), 0x10001);
+ 
+-		iosav_run_once_and_wait(channel);
++			wait_for_iosav(channel);
+ 
+-		const struct iosav_ssq rd_sequence[] = {
+-			/* DRAM command PREA */
+-			[0] = {
+-				.sp_cmd_ctrl = {
+-					.command    = IOSAV_PRE,
+-					.ranksel_ap = 1,
+-				},
+-				.subseq_ctrl = {
+-					.cmd_executions = 1,
+-					.cmd_delay_gap  = 3,
+-					.post_ssq_wait  = ctrl->tRP,
+-					.data_direction = SSQ_NA,
+-				},
+-				.sp_cmd_addr = {
+-					.address = 1 << 10,
+-					.rowbits = 6,
+-					.bank    = 0,
+-					.rank    = slotrank,
+-				},
+-				.addr_update = {
+-					.addr_wrap = 18,
+-				},
+-			},
+-			/* DRAM command ACT */
+-			[1] = {
+-				.sp_cmd_ctrl = {
+-					.command    = IOSAV_ACT,
+-					.ranksel_ap = 1,
+-				},
+-				.subseq_ctrl = {
+-					.cmd_executions = 1,
+-					.cmd_delay_gap  = 3,
+-					.post_ssq_wait  = ctrl->tRCD,
+-					.data_direction = SSQ_NA,
+-				},
+-				.sp_cmd_addr = {
+-					.address = 0,
+-					.rowbits = 6,
+-					.bank    = 0,
+-					.rank    = slotrank,
+-				},
+-			},
+-			/* DRAM command RDA */
+-			[2] = {
+-				.sp_cmd_ctrl = {
+-					.command    = IOSAV_RD,
+-					.ranksel_ap = 3,
++			iosav_write_misc_write_sequence(ctrl, channel, slotrank, 3, 1, 3, 3, 31);
++
++			iosav_run_once_and_wait(channel);
++
++			const struct iosav_ssq rd_sequence[] = {
++				/* DRAM command PREA */
++				[0] = {
++					.sp_cmd_ctrl = {
++						.command    = IOSAV_PRE,
++						.ranksel_ap = 1,
++					},
++					.subseq_ctrl = {
++						.cmd_executions = 1,
++						.cmd_delay_gap  = 3,
++						.post_ssq_wait  = ctrl->tRP,
++						.data_direction = SSQ_NA,
++					},
++					.sp_cmd_addr = {
++						.address = 1 << 10,
++						.rowbits = 6,
++						.bank    = 0,
++						.rank    = slotrank,
++					},
++					.addr_update = {
++						.addr_wrap = 18,
++					},
+ 				},
+-				.subseq_ctrl = {
+-					.cmd_executions = 1,
+-					.cmd_delay_gap  = 3,
+-					.post_ssq_wait  = ctrl->tRP +
+-				ctrl->timings[channel][slotrank].roundtrip_latency +
+-				ctrl->timings[channel][slotrank].io_latency,
+-					.data_direction = SSQ_RD,
++				/* DRAM command ACT */
++				[1] = {
++					.sp_cmd_ctrl = {
++						.command    = IOSAV_ACT,
++						.ranksel_ap = 1,
++					},
++					.subseq_ctrl = {
++						.cmd_executions = 1,
++						.cmd_delay_gap  = 3,
++						.post_ssq_wait  = ctrl->tRCD,
++						.data_direction = SSQ_NA,
++					},
++					.sp_cmd_addr = {
++						.address = 0,
++						.rowbits = 6,
++						.bank    = 0,
++						.rank    = slotrank,
++					},
+ 				},
+-				.sp_cmd_addr = {
+-					.address = 8,
+-					.rowbits = 6,
+-					.bank    = 0,
+-					.rank    = slotrank,
++				/* DRAM command RDA */
++				[2] = {
++					.sp_cmd_ctrl = {
++						.command    = IOSAV_RD,
++						.ranksel_ap = 3,
++					},
++					.subseq_ctrl = {
++						.cmd_executions = 1,
++						.cmd_delay_gap  = 3,
++						.post_ssq_wait  = ctrl->tRP +
++					ctrl->timings[channel][slotrank].roundtrip_latency +
++					ctrl->timings[channel][slotrank].io_latency,
++						.data_direction = SSQ_RD,
++					},
++					.sp_cmd_addr = {
++						.address = 8,
++						.rowbits = 6,
++						.bank    = 0,
++						.rank    = slotrank,
++					},
+ 				},
+-			},
+-		};
+-		iosav_write_sequence(channel, rd_sequence, ARRAY_SIZE(rd_sequence));
++			};
++			iosav_write_sequence(channel, rd_sequence, ARRAY_SIZE(rd_sequence));
+ 
+-		iosav_run_once_and_wait(channel);
++			iosav_run_once_and_wait(channel);
+ 
+-		FOR_ALL_LANES {
+-			u64 res = mchbar_read32(lane_base[lane] + GDCRTRAININGRESULT1(channel));
+-			res |= ((u64)mchbar_read32(lane_base[lane] +
+-				GDCRTRAININGRESULT2(channel))) << 32;
++			FOR_ALL_LANES {
++				u64 res = mchbar_read32(lane_base[lane] + GDCRTRAININGRESULT1(channel));
++				res |= ((u64)mchbar_read32(lane_base[lane] +
++					GDCRTRAININGRESULT2(channel))) << 32;
+ 
+-			old = ctrl->timings[channel][slotrank].lanes[lane].tx_dqs;
+-			ctrl->timings[channel][slotrank].lanes[lane].tx_dqs +=
+-				get_dqs_flyby_adjust(res) * QCLK_PI;
++				if (!(valid_mask & (1U << lane)) && is_valid_flyby_res(res)) {
++					lane_res[lane] = res;
++					valid_mask |= (1U << lane);
++				}
++			}
++		}
+ 
+-			printram("High adjust %d:%016llx\n", lane, res);
+-			printram("Bval+: %d, %d, %d, % 4d -> % 4d\n", channel, slotrank, lane,
+-				old, ctrl->timings[channel][slotrank].lanes[lane].tx_dqs);
++		/* Unwrap write-leveling tx_dqs monotonically across the DIMM fly-by chain */
++		int unwrapped[NUM_LANES] = {0};
++		unwrapped[0] = raw[0];
++		for (lane = 1; lane < ctrl->lanes; lane++) {
++			int v = raw[lane];
++			while (v + 48 < unwrapped[lane - 1])
++				v += 2 * QCLK_PI;
++			while (v - 96 > unwrapped[lane - 1])
++				v -= 2 * QCLK_PI;
++			unwrapped[lane] = v;
++		}
++
++		int cand_shifts[NUM_LANES];
++		int cand_cnt = 0;
++		FOR_ALL_LANES {
++			if (!(valid_mask & (1U << lane)))
++				continue;
++			const int adj = get_dqs_flyby_adjust(lane_res[lane]);
++			const int target = raw[lane] + adj * QCLK_PI;
++			const int shift = target - unwrapped[lane];
++			if (target >= 0 &&
++			    unwrapped[0] + shift >= 0 &&
++			    unwrapped[ctrl->lanes - 1] + shift <= MAX_TX_DQS) {
++				cand_shifts[cand_cnt++] = shift;
++			}
++		}
++
++		if (cand_cnt > 0) {
++			int best_shift = cand_shifts[0];
++			int best_freq = 0;
++			for (int i = 0; i < cand_cnt; i++) {
++				int freq = 0;
++				for (int j = 0; j < cand_cnt; j++) {
++					if (cand_shifts[j] == cand_shifts[i])
++						freq++;
++				}
++				if (freq > best_freq ||
++				    (freq == best_freq && cand_shifts[i] > best_shift)) {
++					best_freq = freq;
++					best_shift = cand_shifts[i];
++				}
++			}
++			FOR_ALL_LANES {
++				int next_dqs = unwrapped[lane] + best_shift;
++				if (next_dqs < 0)
++					next_dqs = 0;
++				else if (next_dqs > MAX_TX_DQS)
++					next_dqs = MAX_TX_DQS;
++				ctrl->timings[channel][slotrank].lanes[lane].tx_dqs = next_dqs;
++			}
++			printk(BIOS_INFO, "RAMINIT flyby ch%d r%d: valid=0x%02x shift=%d\n",
++			       channel, slotrank, valid_mask, best_shift);
++		} else {
++			printk(BIOS_WARNING,
++			       "RAMINIT flyby ch%d r%d: no uniform shift (valid=0x%02x), using clamped per-lane\n",
++			       channel, slotrank, valid_mask);
++			FOR_ALL_LANES {
++				u64 res = (valid_mask & (1U << lane)) ? lane_res[lane] :
++					((u64)mchbar_read32(lane_base[lane] + GDCRTRAININGRESULT1(channel)) |
++					 ((u64)mchbar_read32(lane_base[lane] + GDCRTRAININGRESULT2(channel)) << 32));
++				int adj = get_dqs_flyby_adjust(res);
++				int next_dqs = raw[lane] + adj * QCLK_PI;
++				if (next_dqs < 0)
++					next_dqs = 0;
++				else if (next_dqs > MAX_TX_DQS)
++					next_dqs = MAX_TX_DQS;
++				ctrl->timings[channel][slotrank].lanes[lane].tx_dqs = next_dqs;
++			}
+ 		}
+ 	}
+ 	mchbar_write32(GDCRTRAININGMOD, 0);
+@@ -1856,7 +1947,8 @@ static int jedec_write_leveling(ramctr_timing *ctrl)
+ 		mchbar_read32(IOSAV_STATUS_ch(channel));
+ 		wait_for_iosav(channel);
+ 
+-		iosav_write_zqcs_sequence(channel, 0, 4, 101, 31);
++		const int zq_rank = (ctrl->rankmap[channel] & 1) ? 0 : 2;
++		iosav_write_zqcs_sequence(channel, zq_rank, 4, 101, 31);
+ 
+ 		iosav_run_once_and_wait(channel);
+ 	}
+@@ -1916,10 +2008,14 @@ static int test_command_training(ramctr_timing *ctrl, int channel, int slotrank)
+ 	int ctr = 0;
+ 	int lane;
+ 
+-	for (tx_dq_delta = -5; tx_dq_delta <= 5; tx_dq_delta++) {
++	for (tx_dq_delta = -8; tx_dq_delta <= 8; tx_dq_delta++) {
+ 		FOR_ALL_LANES {
+-			ctrl->timings[channel][slotrank].lanes[lane].tx_dq =
+-			    saved_rt.lanes[lane].tx_dq + tx_dq_delta;
++			int v = saved_rt.lanes[lane].tx_dq + tx_dq_delta;
++			if (v < 0)
++				v = 0;
++			else if (v > MAX_TX_DQ)
++				v = MAX_TX_DQ;
++			ctrl->timings[channel][slotrank].lanes[lane].tx_dq = v;
+ 		}
+ 		program_timings(ctrl, channel);
+ 		FOR_ALL_LANES {
+@@ -2009,7 +2105,7 @@ static void reprogram_320c(ramctr_timing *ctrl)
+ 
+ #define MIN_C320C_LEN 13
+ 
+-static int try_cmd_stretch(ramctr_timing *ctrl, int channel, int cmd_stretch)
++static int try_cmd_stretch(ramctr_timing *ctrl, int channel, int cmd_stretch, int min_len)
+ {
+ 	struct ram_rank_timings saved_timings[NUM_CHANNELS][NUM_SLOTRANKS];
+ 	uint32_t stats_bm[NUM_SLOTRANKS][_DIV_32_ROUND_UP(CT_PI_LENGTH)] = {0};
+@@ -2063,7 +2159,7 @@ static int try_cmd_stretch(ramctr_timing *ctrl, int channel, int cmd_stretch)
+ 		printram("cmd_stretch: %d, %d: % 4d-% 4d-% 4d\n",
+ 				 channel, slotrank, rn.start, rn.middle, rn.end);
+ 
+-		if (rn.all || rn.length < MIN_C320C_LEN) {
++		if (rn.all || rn.length < min_len) {
+ 			FOR_ALL_POPULATED_RANKS {
+ 				ctrl->timings[channel][slotrank] =
+ 					saved_timings[channel][slotrank];
+@@ -2102,16 +2198,34 @@ int command_training(ramctr_timing *ctrl)
+ 		 * Single DIMM per channel:
+ 		 * Try command rate 1T and 2T
+ 		 */
++		struct {
++			int stretch;
++			int min_len;
++		} attempts[] = {
++			{ 0, MIN_C320C_LEN },
++			{ 2, MIN_C320C_LEN },
++			{ 3, MIN_C320C_LEN },
++			{ 2, 6 },
++			{ 3, 6 },
++		};
++		size_t start_idx = 0;
++
+ 		cmdrate = ((ctrl->rankmap[channel] & 0x5) == 0x5);
+ 		if (ctrl->tCMD)
+ 			/* XMP gives the CMD rate in clock ticks, not ns */
+ 			cmdrate = MIN(DIV_ROUND_UP(ctrl->tCMD, 256) - 1, 1);
+-
+-		for (; cmdrate < 2; cmdrate++) {
+-			err = try_cmd_stretch(ctrl, channel, cmdrate << 1);
+-
+-			if (!err)
++		if (cmdrate > 0)
++			start_idx = 1;
++
++		err = (channel << 16) | 1;
++		int used_stretch = 2;
++		for (size_t idx = start_idx; idx < ARRAY_SIZE(attempts); idx++) {
++			err = try_cmd_stretch(ctrl, channel, attempts[idx].stretch,
++					      attempts[idx].min_len);
++			if (!err) {
++				used_stretch = attempts[idx].stretch;
+ 				break;
++			}
+ 		}
+ 
+ 		if (err) {
+@@ -2119,7 +2233,10 @@ int command_training(ramctr_timing *ctrl)
+ 			return err;
+ 		}
+ 
+-		printram("Using CMD rate %uT on channel %u\n", cmdrate + 1, channel);
++		const int rep_sr = (ctrl->rankmap[channel] & 1) ? 0 : 2;
++		printk(BIOS_INFO, "RAMINIT: ch%u trained cmd_stretch=%u pi=%d\n",
++		       channel, used_stretch,
++		       ctrl->timings[channel][rep_sr].pi_coding);
+ 	}
+ 
+ 	FOR_ALL_POPULATED_CHANNELS
+diff --git a/src/northbridge/intel/sandybridge/raminit_native.c b/src/northbridge/intel/sandybridge/raminit_native.c
+index 282058b0..d7175695 100644
+--- a/src/northbridge/intel/sandybridge/raminit_native.c
++++ b/src/northbridge/intel/sandybridge/raminit_native.c
+@@ -9,6 +9,7 @@
+ #include <device/pci_def.h>
+ #include <device/pci_ops.h>
+ #include <northbridge/intel/sandybridge/chip.h>
++#include <option.h>
+ #include <static.h>
+ #include <stdbool.h>
+ #include <stdint.h>
+@@ -16,6 +17,9 @@
+ #include "sandybridge.h"
+ #include "raminit_common.h"
+ #include "raminit_tables.h"
++#if CONFIG(BOARD_ASUS_P8C_WS)
++#include <mainboard/asus/p8x7x-series/variants/p8c_ws/ocmr.h>
++#endif
+ 
+ #define SNB_MIN_DCLK_133_MULT	3
+ #define SNB_MAX_DCLK_133_MULT	8
+@@ -270,6 +274,22 @@ static unsigned int get_mem_min_tck(void)
+ 	u8 rev;
+ 	const struct northbridge_intel_sandybridge_config *cfg = NULL;
+ 
++	if (CONFIG(BOARD_ASUS_P8C_WS) && p8c_ocmr_is_active()) {
++		printk(BIOS_NOTICE, "OCMR: clamping DRAM frequency to DDR3-1333 (666 MHz)\n");
++		return TCK_666MHZ;
++	}
++
++	switch (get_uint_option("dram_max_speed", 0)) {
++	case 1:
++		return TCK_800MHZ;
++	case 2:
++		return TCK_666MHZ;
++	case 3:
++		return TCK_533MHZ;
++	default:
++		break;
++	}
++
+ 	/* Actually, config of MCH or Host Bridge */
+ 	cfg = config_of_soc();
+ 
+@@ -347,7 +367,9 @@ static void find_cas_tck(ramctr_timing *ctrl)
+ 
+ 	printk(BIOS_DEBUG, "PLL_REF100_CFG value: 0x%x\n", ref_100mhz_support);
+ 
+-	ctrl->tCK = get_mem_min_tck();
++	const unsigned int min_tck = get_mem_min_tck();
++	if (ctrl->tCK < min_tck)
++		ctrl->tCK = min_tck;
+ 
+ 	/* Find CAS latency */
+ 	while (1) {
+@@ -656,6 +678,9 @@ int try_init_dram_ddr3(ramctr_timing *ctrl, int fast_boot, bool s3resume, int me
+ 	/* Set version register */
+ 	mchbar_write32(MRC_REVISION, 0xc04eb002);
+ 
++	if (IS_IVY_CPU(ctrl->cpu))
++		mchbar_write32(CHANNEL_HASH, 0);
++
+ 	/* Enable crossover */
+ 	dram_xover(ctrl);
+ 
+diff --git a/src/southbridge/intel/bd82x6x/Kconfig b/src/southbridge/intel/bd82x6x/Kconfig
+index fe260b38..2e7fb7a9 100644
+--- a/src/southbridge/intel/bd82x6x/Kconfig
++++ b/src/southbridge/intel/bd82x6x/Kconfig
+@@ -21,7 +21,7 @@ config SOUTHBRIDGE_INTEL_BD82X6X_COMMON
+ 	select HAVE_USBDEBUG_OPTIONS
+ 	select HAVE_SMI_HANDLER
+ 	select USE_WATCHDOG_ON_BOOT
+-	select PCIEXP_ASPM
++	select PCIEXP_ASPM if !BOARD_ASUS_P8C_WS
+ 	select PCIEXP_COMMON_CLOCK
+ 	select INTEL_DESCRIPTOR_MODE_CAPABLE
+ 	select SOUTHBRIDGE_INTEL_COMMON_GPIO
+diff --git a/src/southbridge/intel/bd82x6x/azalia.c b/src/southbridge/intel/bd82x6x/azalia.c
+index 4eeb3b5c..ffab9a63 100644
+--- a/src/southbridge/intel/bd82x6x/azalia.c
++++ b/src/southbridge/intel/bd82x6x/azalia.c
+@@ -123,8 +123,19 @@ static const char *azalia_acpi_name(const struct device *dev)
+ 	return "HDEF";
+ }
+ 
++static void azalia_read_resources(struct device *dev)
++{
++	struct resource *res;
++
++	pci_dev_read_resources(dev);
++	for (res = dev->resource_list; res; res = res->next) {
++		if ((res->flags & IORESOURCE_MEM) && res->limit > 0xffffffffULL)
++			res->limit = 0xffffffffULL;
++	}
++}
++
+ struct device_operations bd82x6x_azalia_ops = {
+-	.read_resources		= pci_dev_read_resources,
++	.read_resources		= azalia_read_resources,
+ 	.set_resources		= pci_dev_set_resources,
+ 	.enable_resources	= pci_dev_enable_resources,
+ 	.init			= azalia_init,
+diff --git a/src/southbridge/intel/bd82x6x/cfr.c b/src/southbridge/intel/bd82x6x/cfr.c
+index 26363b57..92373e9d 100644
+--- a/src/southbridge/intel/bd82x6x/cfr.c
++++ b/src/southbridge/intel/bd82x6x/cfr.c
+@@ -6,6 +6,7 @@
+ 
+ /* Intel ME State */
+ static const struct sm_object me_state = SM_DECLARE_ENUM({
++	.flags		= CFR_OPTFLAG_RUNTIME,
+ 	.opt_name	= "me_state",
+ 	.ui_name	= "Boot State",
+ 	.ui_helptext	= "Enable or disable the Intel Management Engine",
+diff --git a/src/southbridge/intel/bd82x6x/lpc.c b/src/southbridge/intel/bd82x6x/lpc.c
+index 3244e946..2668f556 100644
+--- a/src/southbridge/intel/bd82x6x/lpc.c
++++ b/src/southbridge/intel/bd82x6x/lpc.c
+@@ -192,6 +192,17 @@ static void pch_power_options(struct device *dev)
+ 
+ 	reg16 |= (1 << 12);	/* Disable SLP stretch after SUS well */
+ 
++	if (CONFIG(BOARD_ASUS_P8C_WS)) {
++		const bool wol_en = get_uint_option("wol_enable", 1) &&
++				    !get_uint_option("erp_ready", 0);
++		if (wol_en)
++			reg16 |= (1 << 13);	/* WOL_EN_OVRD */
++		else
++			reg16 &= ~(1 << 13);
++		printk(BIOS_INFO, "P8C WS: Wake-on-LAN %s (GEN_PMCON_3=0x%04x)\n",
++		       wol_en ? "enabled" : "disabled", reg16);
++	}
++
+ 	pci_write_config16(dev, GEN_PMCON_3, reg16);
+ 	printk(BIOS_INFO, "Set power %s after power failure.\n", state);
+ 
+diff --git a/src/southbridge/intel/bd82x6x/me.c b/src/southbridge/intel/bd82x6x/me.c
+index 08a0c68e..a5533d68 100644
+--- a/src/southbridge/intel/bd82x6x/me.c
++++ b/src/southbridge/intel/bd82x6x/me.c
+@@ -545,8 +545,19 @@ static void intel_me_init(struct device *dev)
+ 	}
+ }
+ 
++static void me_read_resources(struct device *dev)
++{
++	struct resource *res;
++
++	pci_dev_read_resources(dev);
++	for (res = dev->resource_list; res; res = res->next) {
++		if ((res->flags & IORESOURCE_MEM) && res->limit > 0xffffffffULL)
++			res->limit = 0xffffffffULL;
++	}
++}
++
+ static struct device_operations device_ops = {
+-	.read_resources		= pci_dev_read_resources,
++	.read_resources		= me_read_resources,
+ 	.set_resources		= pci_dev_set_resources,
+ 	.enable_resources	= pci_dev_enable_resources,
+ 	.init			= intel_me_init,
+diff --git a/src/southbridge/intel/bd82x6x/smbus.c b/src/southbridge/intel/bd82x6x/smbus.c
+index 9db8d7a9..dc37751d 100644
+--- a/src/southbridge/intel/bd82x6x/smbus.c
++++ b/src/southbridge/intel/bd82x6x/smbus.c
+@@ -27,8 +27,19 @@ static const char *smbus_acpi_name(const struct device *dev)
+ 	return "SBUS";
+ }
+ 
++static void pch_smbus_read_resources(struct device *dev)
++{
++	struct resource *res;
++
++	smbus_read_resources(dev);
++	for (res = dev->resource_list; res; res = res->next) {
++		if ((res->flags & IORESOURCE_MEM) && res->limit > 0xffffffffULL)
++			res->limit = 0xffffffffULL;
++	}
++}
++
+ struct device_operations bd82x6x_smbus_ops = {
+-	.read_resources		= smbus_read_resources,
++	.read_resources		= pch_smbus_read_resources,
+ 	.set_resources		= pci_dev_set_resources,
+ 	.enable_resources	= pci_dev_enable_resources,
+ 	.scan_bus		= scan_smbus,
+diff --git a/src/southbridge/intel/common/smihandler.c b/src/southbridge/intel/common/smihandler.c
+index a0bfc356..89e9eb88 100644
+--- a/src/southbridge/intel/common/smihandler.c
++++ b/src/southbridge/intel/common/smihandler.c
+@@ -80,8 +80,12 @@ static void busmaster_disable_on_bus(int bus)
+ 			if (hdr == PCI_HEADER_TYPE_BRIDGE ||
+ 			    hdr == PCI_HEADER_TYPE_CARDBUS) {
+ 				unsigned int buses;
++				int secbus;
+ 				buses = pci_read_config32(dev, PCI_PRIMARY_BUS);
+-				busmaster_disable_on_bus((buses >> 8) & 0xff);
++				secbus = (buses >> 8) & 0xff;
++				if (secbus <= bus)
++					continue;
++				busmaster_disable_on_bus(secbus);
+ 			}
+ 		}
+ 	}
+@@ -158,7 +162,16 @@ static void southbridge_smi_sleep(void)
+ 	case ACPI_S5:
+ 		printk(BIOS_DEBUG, "SMI#: Entering S5 (Soft Power off)\n");
+ 
+-		write_pmbase32(GPE0_EN, 0);
++		if (CONFIG(BOARD_ASUS_P8C_WS) &&
++		    (pci_read_config16(PCI_DEV(0, 0x1f, 0), D31F0_GEN_PMCON_3) & (1 << 13))) {
++			const u32 wol_gpe = PME_B0_EN | PME_EN | (1 << 9);
++			write_pmbase32(GPE0_STS, PME_B0_STS | PME_STS | PCI_EXP_STS);
++			write_pmbase32(GPE0_EN, wol_gpe);
++			write_pmbase16(PM1_STS, PCIEXPWAK_STS);
++			write_pmbase16(PM1_EN, read_pmbase16(PM1_EN) & ~PCIEXPWAK_DIS);
++		} else {
++			write_pmbase32(GPE0_EN, 0);
++		}
+ 
+ 		/* Always set the flag in case CMOS was changed on runtime. */
+ 		if (power_on_after_fail())
