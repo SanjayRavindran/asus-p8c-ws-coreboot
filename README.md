@@ -118,3 +118,9 @@ sha256sum dump1.bin dump2.bin
 # Check status registers (QE must stay 0 / SR2=0x00 on P8C WS) and flash:
 sudo bash scripts/flash-ch341a.sh outputs/asus-p8c-ws-coreboot-v26.09-minimal-me-full.rom
 ```
+
+### Feature Parity Additions (Cross-Board Sync)
+Aligned with the ASRock H61M-S1 PLUS, ASUS Z97-A, and Supermicro X9SCM-F Coreboot ports:
+- **EDK2 Boot Menu & Timer Parity**: Added 30s idle-timeout `BdsSetConsoleMode (FALSE)` cleanup to `patches/0002-edk2-p8c-ws-boot-secureboot-cbfs-ipxe.patch`, enabled `CONFIG_EDK2_USE_LAPIC_TIMER=y` + `PcdFSBClock=100000000`, and `CONFIG_EDK2_PS2_SUPPORT=y`.
+- **Explicit Security/VMX/Flash Flags**: Explicitly pinned `CONFIG_ENABLE_VMX=y` and `CONFIG_BOOTMEDIA_LOCK_NONE=y` in both `minimal-me` and `mecleaned-compat` defconfigs and verified them in `scripts/build.sh`.
+- **Hardware Safety Preserved**: Single-SPI `QE=0` rule (`Winbond W25Q64BV/CV/FV`) and `C216` VFIO/PEG settings remain unchanged.

@@ -228,7 +228,9 @@ for sym in \
   CONFIG_BOOTMEDIA_LOCK_NONE \
   CONFIG_EDK2_HAVE_EFI_SHELL \
   CONFIG_EDK2_SECURE_BOOT_SUPPORT \
-  CONFIG_EDK2_SERIAL_SUPPORT; do
+  CONFIG_EDK2_SERIAL_SUPPORT \
+  CONFIG_EDK2_PS2_SUPPORT \
+  CONFIG_EDK2_USE_LAPIC_TIMER; do
   grep -q "^${sym}=y$" .config || { echo "ERROR: Missing ${sym}=y in .config" >&2; exit 1; }
 done
 echo "Verified .config: ASPM=n, Above4G=y, ReBar=y, VMX=y, HideMEI=y, ECC=y, SMMSTORE=y, TPM1=y, LockNone=y, EFI_Shell=y, SecureBoot=y, Serial=y."
